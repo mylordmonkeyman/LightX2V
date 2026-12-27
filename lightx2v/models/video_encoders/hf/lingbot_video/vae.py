@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.models.video_encoders.hf.cosmos3.vae import (
@@ -21,7 +22,7 @@ from lightx2v.models.video_encoders.hf.cosmos3.vae import (
     patchify,
     unpatchify,
 )
-from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -330,7 +331,9 @@ class LingBotVideoWanVAE:
         self.config = config
         self.cpu_offload = config.get("vae_cpu_offload", config.get("cpu_offload", False))
         self.device = torch.device("cpu") if self.cpu_offload else torch.device(AI_DEVICE)
-        self.dtype = GET_DTYPE()
+        requested_dtype = config.get("vae_dtype")
+        self.dtype = GET_DTYPE() if requested_dtype is None else DTYPE_MAP[requested_dtype]
+        self.channels_last = config.get("vae_channels_last", True)
         self.load()
 
     def load(self):
@@ -353,7 +356,14 @@ class LingBotVideoWanVAE:
                 if tensor.is_floating_point():
                     tensor = tensor.to(dtype=self.dtype)
                 state[key] = tensor
-        self.model.load_state_dict(state, strict=False)
+        incompatible = self.model.load_state_dict(state, strict=False)
+        if incompatible.missing_keys or incompatible.unexpected_keys:
+            logger.warning("LingBot VAE checkpoint mismatch: missing={}, unexpected={}", incompatible.missing_keys, incompatible.unexpected_keys)
+            if self.config.get("lingbot_video_reference_offload", False):
+                missing_decoder = [key for key in incompatible.missing_keys if key.startswith(("decoder.", "post_quant_conv."))]
+                if missing_decoder:
+                    raise ValueError(f"Reference VAE is missing decoder weights: {missing_decoder}")
+        logger.info("LingBot VAE dtype={}, channels_last_3d={}", self.dtype, self.channels_last)
         self.model.eval().requires_grad_(False)
         self.latents_mean = torch.tensor(self.vae_config["latents_mean"], dtype=torch.float32).view(1, -1, 1, 1, 1)
         self.latents_std = torch.tensor(self.vae_config["latents_std"], dtype=torch.float32).view(1, -1, 1, 1, 1)
@@ -407,7 +417,7 @@ class LingBotVideoWanVAE:
         latents = latents.to(device=next(self.model.parameters()).device, dtype=torch.float32)
         z_raw = self._dit_latent_to_vae(latents).to(dtype=self.dtype)
         if z_raw.ndim == 5:
-            z_raw = z_raw.contiguous(memory_format=torch.channels_last_3d)
+            z_raw = z_raw.contiguous(memory_format=torch.channels_last_3d if self.channels_last else torch.contiguous_format)
         decoded = self.model.decode(z_raw).sample.float().clamp_(-1, 1)
         if self.cpu_offload:
             if not save_tensor:
