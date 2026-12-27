@@ -1,4 +1,5 @@
 import torch
+from loguru import logger
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.lingbot_video.infer.post_infer import LingBotVideoPostInfer
@@ -7,6 +8,7 @@ from lightx2v.models.networks.lingbot_video.infer.transformer_infer import LingB
 from lightx2v.models.networks.lingbot_video.weights.post_weights import LingBotVideoPostWeights
 from lightx2v.models.networks.lingbot_video.weights.pre_weights import LingBotVideoPreWeights
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoTransformerWeights
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class LingBotVideoTransformerModel(BaseTransformerModel):
@@ -20,7 +22,28 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
         if config.get("cfg_parallel", False):
             raise NotImplementedError("LingBot-Video uses serial CFG in this LightX2V backend.")
         if config.get("cpu_offload", False):
-            raise NotImplementedError("LingBot-Video CPU offload is not implemented yet.")
+            if not config.get("lingbot_video_reference_offload", False):
+                raise NotImplementedError("Select lingbot_video_reference_offload for synchronous reference offload.")
+            if AI_DEVICE != "cuda" or torch.device(device).type != "cpu":
+                raise ValueError("Reference offload requires CUDA inference and CPU checkpoint loading.")
+            unsupported = (
+                "tensor_parallel",
+                "parallel",
+                "use_compile",
+                "lazy_load",
+                "dit_disk_streaming",
+                "dit_quantized",
+                "shared_cpu_weights",
+                "cpu_offload_numa",
+                "cpu_offload_block_contiguous",
+                "dummy_model",
+            )
+            if any(config.get(name, False) for name in unsupported):
+                raise NotImplementedError("Reference offload supports only private, unquantized, eager single-GPU inference.")
+            if config.get("attn_type") != "torch_sdpa" or config.get("moe_backend") != "torch_expert_loop":
+                raise ValueError("Reference offload requires torch_sdpa and torch_expert_loop.")
+            if lora_path is not None or config.get("lora_mode", "merge") != "merge":
+                raise NotImplementedError("Reference offload supports merged LoRA only.")
         super().__init__(model_path, config, device, None, lora_path, lora_strength)
         self.sensitive_layer = {
             "time_embedder",
@@ -40,6 +63,32 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
+
+    def _apply_weights(self, weight_dict=None):
+        if not self.cpu_offload:
+            return super()._apply_weights(weight_dict)
+
+        # Keep the converted (and, if requested, merged) checkpoint in ordinary
+        # CPU RAM. Stage immutable blocks independently, avoiding a second
+        # pinned host copy or a full CUDA-resident checkpoint.
+        source = self.original_weight_dict if weight_dict is None else weight_dict
+        blocks = [{} for _ in range(self.config["depth"])]
+        non_block = {}
+        for name, tensor in source.items():
+            if tensor.device.type != "cpu":
+                raise ValueError(f"Expected CPU reference weight: {name}")
+            if name.startswith("blocks."):
+                index = int(name.split(".", 2)[1])
+                blocks[index][name] = tensor
+            else:
+                non_block[name] = tensor.to(AI_DEVICE)
+        if not all(blocks):
+            raise ValueError("Missing transformer blocks in reference checkpoint")
+        self.pre_weight.load(non_block)
+        self.post_weight.load(non_block)
+        self.transformer_weights.cpu_reference_blocks = blocks
+        logger.info("LingBot reference: {} CPU-resident blocks, synchronous one-block staging", len(blocks))
+        del self.original_weight_dict
 
     def _init_infer_class(self):
         if self.config.get("feature_caching", "NoCaching") != "NoCaching":

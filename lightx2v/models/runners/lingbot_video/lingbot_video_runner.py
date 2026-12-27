@@ -41,7 +41,7 @@ def build_lingbot_video_model_with_lora(model_kwargs, config, lora_configs):
     if config.get("dit_quantized", False):
         raise ValueError("LingBot-Video merged LoRA inference requires original, non-quantized DiT weights.")
     model = LingBotVideoTransformerModel(**model_kwargs)
-    LoraAdapter(model).apply_lora(lora_configs, model_type="lingbot_video")
+    LoraAdapter(model).apply_lora(lora_configs, model_type="lingbot_video", strict=config.get("lingbot_video_reference_offload", False))
     return model
 
 

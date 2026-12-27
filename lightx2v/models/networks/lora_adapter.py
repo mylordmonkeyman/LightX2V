@@ -23,7 +23,7 @@ class LoraAdapter:
             tensor_dict = {key: f.get_tensor(key).to(dtype).to(self.device) for key in f.keys()}
         return tensor_dict
 
-    def apply_lora(self, lora_configs, model_type=None):
+    def apply_lora(self, lora_configs, model_type=None, *, strict=False):
         if not hasattr(self.model, "original_weight_dict"):
             logger.error("Model does not have 'original_weight_dict'. Cannot apply LoRA.")
             return False
@@ -38,10 +38,13 @@ class LoraAdapter:
                 lora_weights=lora_weights,
                 strength=lora_strength,
                 lora_dtype=self.lora_dtype,
+                raise_on_error=strict,
             )
             if applied:
                 logger.info("Applied {} LoRA adjustments to {} from {} (strength={})", applied, model_name, path, lora_strength)
             else:
+                if strict:
+                    raise ValueError(f"No LoRA weights from {path} matched {model_name}")
                 logger.warning("No LoRA weights from {} were applied to {}", path, model_name)
             del lora_weights
             gc.collect()

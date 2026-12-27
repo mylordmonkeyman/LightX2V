@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
 
 
@@ -107,6 +108,22 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
     def infer(self, block_weights, pre_infer_out):
         hidden_states = pre_infer_out.hidden_states
+        if self.config.get("cpu_offload", False):
+            # No prefetch, quantization, fused routing changes or persistent
+            # GPU expert cache: this is a deliberately simple reference path.
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                for block_idx, cpu_weights in enumerate(block_weights.cpu_reference_blocks):
+                    block = LingBotVideoBlockWeights(block_idx, self.config)
+                    device_weights = {name: tensor.to(hidden_states.device) for name, tensor in cpu_weights.items()}
+                    block.load(device_weights)
+                    del device_weights
+                    hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
+                    # Ensure no kernel still reads the ephemeral GPU weights.
+                    torch.cuda.synchronize(hidden_states.device)
+                    del block
+            return hidden_states
         for block_idx, block in enumerate(block_weights.blocks):
             hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
         return hidden_states

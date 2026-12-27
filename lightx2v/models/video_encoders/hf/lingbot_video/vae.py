@@ -387,7 +387,7 @@ class LingBotVideoWanVAE:
         device = next(self.model.parameters()).device
         pixel = pixel.to(device=device, dtype=torch.float32)
         norm_pixel = (pixel - 0.5) / 0.5
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        with torch.autocast("cuda", dtype=self.dtype, enabled=device.type == "cuda" and self.dtype in (torch.float16, torch.bfloat16)):
             encoded = self.model.encode(norm_pixel)
         latents = encoded.latent_dist.sample(generator)
         latents = self._vae_latent_to_dit(latents).to(dtype=torch.float32)
