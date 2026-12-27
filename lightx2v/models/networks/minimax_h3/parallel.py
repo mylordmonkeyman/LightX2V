@@ -44,7 +44,7 @@ def split_tensor_parallel_weight(key, tensor, tp_size, tp_rank, *, text_refiner_
         return torch.cat((value.chunk(tp_size, dim=0)[tp_rank], gate.chunk(tp_size, dim=0)[tp_rank]), dim=0).contiguous()
     if tensor.shape[0] % tp_size:
         raise ValueError(f"Cannot column-shard {key} shape {tuple(tensor.shape)} across TP size {tp_size}")
-    return torch.chunk(tensor, tp_size, dim=0)[tp_rank].contiguous()
+    return torch.chunk(tensor, tp_size, dim=0)[tp_rank].clone(memory_format=torch.contiguous_format)
 
 
 def packed_row_slice(total_length, group):

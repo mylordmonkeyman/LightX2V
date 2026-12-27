@@ -2,6 +2,8 @@
 
 import gc
 import math
+import os
+import time
 from collections import Counter
 
 import torch
@@ -122,6 +124,11 @@ class MiniMaxH3LoraAdapter(LoraAdapter):
 
     @torch.no_grad()
     def _merge_file(self, path, strength=1.0, alpha=None):
+        telemetry_enabled = bool(self.model.config.get("h3_benchmark_load_telemetry", False))
+        started_epoch = time.time()
+        started = time.perf_counter()
+        source_tensor_bytes = 0
+        sharded_factor_bytes = 0
         with safe_open(path, framework="pt", device="cpu") as source:
             pairs = read_lora_pairs(source, alpha)
             cached_shapes = cached_modulation_shapes(self.model.config) if self.model.use_adaln_cache else {}
@@ -133,7 +140,12 @@ class MiniMaxH3LoraAdapter(LoraAdapter):
                         raise ValueError(f"Cached LoRA shape mismatch for {model_key}: {shape}")
                     continue
                 parameter = self.model.original_weight_dict[model_key]
-                up, down = self._shard_factors(model_key, source.get_tensor(up_key), source.get_tensor(down_key))
+                up, down = source.get_tensor(up_key), source.get_tensor(down_key)
+                if telemetry_enabled:
+                    source_tensor_bytes += up.numel() * up.element_size() + down.numel() * down.element_size()
+                up, down = self._shard_factors(model_key, up, down)
+                if telemetry_enabled:
+                    sharded_factor_bytes += up.numel() * up.element_size() + down.numel() * down.element_size()
                 merge_lora_weight(parameter, up, down, pair_alpha, strength, lora_dtype=self.lora_dtype, device=self._merge_device(parameter))
                 del up, down
                 if index % 24 == 0 or index == len(pairs):
@@ -145,6 +157,24 @@ class MiniMaxH3LoraAdapter(LoraAdapter):
             len(pairs),
             strength,
         )
+        if telemetry_enabled:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            if not hasattr(self.model, "h3_lora_file_stats"):
+                self.model.h3_lora_file_stats = []
+            self.model.h3_lora_file_stats.append(
+                {
+                    "file": os.path.basename(path),
+                    "file_size_bytes": os.path.getsize(path),
+                    "layers": len(pairs),
+                    "source_tensor_bytes": source_tensor_bytes,
+                    "sharded_factor_bytes": sharded_factor_bytes,
+                    "started_epoch": started_epoch,
+                    "finished_epoch": time.time(),
+                    "elapsed_seconds": time.perf_counter() - started,
+                    "strength": float(strength),
+                }
+            )
         return len(pairs)
 
     def apply_lora(self, lora_configs):

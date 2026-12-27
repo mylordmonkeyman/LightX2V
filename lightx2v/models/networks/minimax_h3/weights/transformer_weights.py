@@ -218,7 +218,7 @@ class MiniMaxH3TransformerBlockWeights(WeightModule):
                     bias=True,
                     create_cuda_buffer=create_cuda_buffer,
                     tp_split="col",
-                    quant_scheme=config.get("adaln_quant_scheme"),
+                    quant_scheme="Default-ForceFp32" if config.get("h3_adaln_curve", False) else config.get("adaln_quant_scheme"),
                 ),
             )
 

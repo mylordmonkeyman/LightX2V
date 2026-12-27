@@ -1,6 +1,7 @@
 import gc
 import math
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -66,6 +67,22 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
                 raise ValueError("LoRA consumer fusion does not support GEMM calibration")
         validate_minimax_h3_residency_config(config)
         self.lora_alpha = lora_alpha
+        self.h3_checkpoint_file_stats = []
+        self.h3_v100_fp16 = bool(config.get("h3_v100_fp16", False))
+        self.h3_adaln_curve = bool(config.get("h3_adaln_curve", False))
+        if self.h3_v100_fp16:
+            if GET_DTYPE() != torch.float16:
+                raise ValueError("h3_v100_fp16 requires DTYPE=FP16")
+            if (
+                any(config.get(key, False) for key in ("dit_quantized", "seq_parallel", "use_adaln_cache", "use_compile", "cpu_offload", "dit_disk_streaming", "cpu_weight_store"))
+                or config.get("lora_mode", "merge") != "merge"
+            ):
+                raise ValueError("The isolated V100 route supports resident unquantized DiT with merged LoRA, without SP, compilation or AdaLN cache")
+        if self.h3_adaln_curve:
+            if config.get("use_adaln_cache", False) or config.get("dit_quantized", False):
+                raise ValueError("Online H3 AdaLN curve requires an unquantized checkpoint without persistent AdaLN cache")
+            if int(config.get("adaln_curve_grid", 0)) < 2 or int(config.get("time_embed_dim", 0)) < 1:
+                raise ValueError("H3 curve requires adaln_curve_grid>=2 and time_embed_dim>=1")
         config.setdefault("use_fused_qkv", bool(config.get("dit_quantized", False)))
         if config.get("cpu_offload_block_contiguous", False):
             for option in ("use_fused_qkv", "dit_release_block_offload_buffers", "dit_quantized"):
@@ -94,8 +111,8 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         # Model offload moves pre/blocks/post together. Pre/post residency only applies
         # to block offload and is ignored otherwise.
         self.prepost_resident = self.block_offload and config.get("dit_prepost_resident", False)
-        if GET_DTYPE() != torch.bfloat16:
-            raise ValueError("MiniMax-H3 requires DTYPE=BF16; input/time/output projections use FP32 internally.")
+        if GET_DTYPE() != torch.bfloat16 and not self.h3_v100_fp16:
+            raise ValueError("MiniMax-H3 requires DTYPE=BF16 unless h3_v100_fp16 is enabled")
         if config.get("cfg_parallel", False) or config.get("enable_cfg", False):
             raise ValueError("MiniMax-H3 is guidance-distilled and does not have a CFG/unconditional branch")
         if config.get("dit_quantized", False):
@@ -154,6 +171,8 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             "proj_out",
             "audio_proj_out",
         }
+        if self.h3_adaln_curve:
+            self.sensitive_layer.add("adaln_t_table")
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -409,11 +428,18 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             text_refiner_tensor_parallel=self.config.get("text_refiner_tensor_parallel", True),
         )
 
+    def _coerce_checkpoint_tensor(self, key, tensor):
+        if not self.h3_v100_fp16:
+            return tensor
+        if key.startswith(("context_embedder.", "token_refiner.")) or key == "adaln_t_table":
+            return tensor.to(torch.float32)
+        if tensor.dtype == torch.bfloat16:
+            return tensor.to(torch.float16)
+        return tensor
+
     def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
         weight_dict = super()._load_dummy_ckpt(unified_dtype, sensitive_layer)
-        if not self.use_tp:
-            return weight_dict
-        return {key: self._select_tensor_parallel_shard(key, tensor) for key, tensor in weight_dict.items()}
+        return {key: self._select_tensor_parallel_shard(key, self._coerce_checkpoint_tensor(key, tensor)) for key, tensor in weight_dict.items()}
 
     def _attach_stored_weights(self, store, checkpoint_path):
         from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
@@ -517,12 +543,36 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         # Reading a full tensor directly on the accelerator and then slicing it
         # can retain the full checkpoint storage behind a small TP view. Shard
         # on CPU first so accelerator memory contains only this rank's weights.
-        weight_dict = {
-            key: self._select_tensor_parallel_shard(key, tensor).to(device=load_device)
-            for key, tensor in source.items()
-            if not any(remove_key in key for remove_key in self.remove_keys) and (preserve_keys is None or any(preserve_key in key for preserve_key in preserve_keys))
-        }
+        telemetry = bool(self.config.get("h3_benchmark_load_telemetry", False))
+        started_epoch = time.time()
+        started = time.perf_counter()
+        source_tensor_bytes = retained_tensor_bytes = tensor_count = 0
+        weight_dict = {}
+        for key, tensor in source.items():
+            if any(remove_key in key for remove_key in self.remove_keys) or (preserve_keys is not None and not any(preserve_key in key for preserve_key in preserve_keys)):
+                continue
+            retained = self._select_tensor_parallel_shard(key, self._coerce_checkpoint_tensor(key, tensor)).to(device=load_device)
+            weight_dict[key] = retained
+            if telemetry:
+                source_tensor_bytes += tensor.numel() * tensor.element_size()
+                retained_tensor_bytes += retained.numel() * retained.element_size()
+                tensor_count += 1
+        if telemetry and torch.device(load_device).type == "cuda":
+            torch.cuda.synchronize(torch.device(load_device))
         self._validate_checkpoint_devices(weight_dict, load_device)
+        if telemetry:
+            self.h3_checkpoint_file_stats.append(
+                {
+                    "file": os.path.basename(file_path),
+                    "file_size_bytes": os.path.getsize(file_path),
+                    "tensor_count": tensor_count,
+                    "source_tensor_bytes": source_tensor_bytes,
+                    "retained_tensor_bytes": retained_tensor_bytes,
+                    "started_epoch": started_epoch,
+                    "finished_epoch": time.time(),
+                    "elapsed_seconds": time.perf_counter() - started,
+                }
+            )
         return weight_dict
 
     def _init_infer_class(self):
