@@ -42,6 +42,9 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         self.num_heads = global_num_heads // self.tp_size
         self.head_dim = int(config.get("attention_head_dim", 128))
         self.infer_dtype = GET_DTYPE()
+        self.h3_v100_fp16 = bool(config.get("h3_v100_fp16", False))
+        self.h3_adaln_curve = bool(config.get("h3_adaln_curve", False))
+        self.h3_finite_check = bool(config.get("h3_finite_check", False))
         self.use_lora_consumer = config.get("lora_mode", "merge") == "consumer"
         self.use_fused_qkv = bool(config.get("use_fused_qkv", False))
         self.use_fused_qkv_norm_rope = bool(config.get("use_fused_qkv_norm_rope", False))
@@ -161,6 +164,9 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         else:
             q, k, v = self.project_qkv(weights, hidden_states)
             out = self._parallel_attention(weights, pre_infer_out, q, k, v)
+        if self.h3_v100_fp16:
+            projected = weights.to_out.apply((out.float() / 64.0).to(self.infer_dtype))
+            return projected.float() * 64.0
         out = out.to(self.infer_dtype)
         return project_parts(weights.to_out, out, base_out) if self.use_lora_consumer else weights.to_out.apply(out)
 
@@ -174,6 +180,10 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
             value, gate = parts.materialize().chunk(2, dim=-1)
             return ProjectionParts(weights.apply_swiglu(value, gate))
         value, gate = weights.in_proj.apply(hidden_states).chunk(2, dim=-1)
+        if self.h3_v100_fp16:
+            activated = value.float() * F.silu(gate.float())
+            projected = weights.out_proj.apply((activated / 256.0).to(self.infer_dtype))
+            return projected.float() * 256.0
         return weights.apply_swiglu(value, gate)
 
     @staticmethod
@@ -192,6 +202,14 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation.chunk(6, dim=-1)
         indices = pre_infer_out.adaln_indices
 
+        if self.h3_v100_fp16:
+            hidden_states = hidden_states.float()
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation.float().chunk(6, dim=-1)
+            normed = weights.norm1.apply(hidden_states).float() * (1.0 + scale_msa.index_select(0, indices)) + shift_msa.index_select(0, indices)
+            hidden_states = hidden_states + gate_msa.index_select(0, indices) * self._attention(weights.attn, normed.to(self.infer_dtype), pre_infer_out)
+            normed = weights.norm2.apply(hidden_states).float() * (1.0 + scale_mlp.index_select(0, indices)) + shift_mlp.index_select(0, indices)
+            return hidden_states + gate_mlp.index_select(0, indices) * self._ff(weights.ff, normed.to(self.infer_dtype))
+
         hidden_states, normed = self._adaln(weights.norm1, hidden_states, shift_msa, scale_msa, indices)
         attention = self._attention(weights.attn, normed, pre_infer_out, base_projections[0]) if self.use_lora_consumer else self._attention(weights.attn, normed, pre_infer_out)
         hidden_states, normed = self._adaln(weights.norm2, hidden_states, shift_mlp, scale_mlp, indices, attention, gate_msa)
@@ -206,7 +224,8 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         # immediately before the (possibly quantized) AdaLN projection.
         if pre_infer_out.temb is None:
             raise RuntimeError("MiniMax-H3 timestep embedding is missing")
-        modulation = weights.adaln.apply(F.silu(pre_infer_out.temb).to(self.infer_dtype))
+        adaln_input = pre_infer_out.temb if self.h3_adaln_curve else F.silu(pre_infer_out.temb).to(self.infer_dtype)
+        modulation = weights.adaln.apply(adaln_input)
         modulation = self._gather_tp_last_dim(modulation)
         return modulation.view(-1, 6 * self.hidden_size)
 
@@ -239,10 +258,27 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
             base_projections = tuple(base_projection(module) if module.has_lora_branch else None for module in projections)
         return super().run_block(block_idx, block, hidden_states, pre_infer_out, adaln_table, base_projections)
 
+    def _check_finite(self, block_index, hidden_states):
+        if not self.h3_finite_check:
+            return
+        finite = torch.isfinite(hidden_states)
+        if not bool(finite.all()):
+            bad = int((~finite).sum().item())
+            raise FloatingPointError(f"MiniMax-H3 block {block_index} produced {bad} non-finite residual values")
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            logger.info(
+                "MiniMax-H3 finite gate block {}: min={:.6g}, max={:.6g}, absmax={:.6g}",
+                block_index,
+                float(hidden_states.min()),
+                float(hidden_states.max()),
+                float(hidden_states.abs().max()),
+            )
+
     def infer_without_offload(self, blocks, hidden_states, pre_infer_out):
         for block_index, block in enumerate(blocks):
             self.block_idx = block_index
             hidden_states = self.run_block(block_index, block, hidden_states, pre_infer_out)
+            self._check_finite(block_index, hidden_states)
         return hidden_states
 
     def infer(self, block_weights, pre_infer_out):

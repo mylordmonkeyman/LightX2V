@@ -388,3 +388,9 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 <div align="center">
 由 LightX2V 团队用 ❤️ 构建
 </div>
+
+
+## Tesla V100 / MiniMax H3
+
+- [V100 FP16 TP4 workflow](docs/minimax_h3_v100_tp4.md)
+- [Original fork benchmark](docs/minimax_h3_v100_tp4_benchmark.md)

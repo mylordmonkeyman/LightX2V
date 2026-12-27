@@ -388,3 +388,9 @@ For questions, suggestions, or support, please feel free to reach out through:
 <div align="center">
 Built with ❤️ by the LightX2V team
 </div>
+
+
+## Tesla V100 / MiniMax H3
+
+- [V100 FP16 TP4 workflow](docs/minimax_h3_v100_tp4.md)
+- [Original fork benchmark](docs/minimax_h3_v100_tp4_benchmark.md)

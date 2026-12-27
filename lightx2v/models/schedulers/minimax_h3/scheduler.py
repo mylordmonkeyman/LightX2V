@@ -43,6 +43,22 @@ def _make_schedule(infer_steps: int, shift: float, device, distilled_sigma_value
     return sigmas, 1.0 - sigmas[:-1]
 
 
+def _make_v100_schedule(infer_steps, shift, device, base_sigmas=None):
+    """Original V100 grid convention: infer_steps counts evaluations here."""
+    if infer_steps < 1 or not math.isfinite(shift) or shift <= 0:
+        raise ValueError("MiniMax-H3 V100 requires positive steps and flow shift")
+    base = torch.linspace(1.0, 0.0, infer_steps + 1, dtype=torch.float32) if base_sigmas is None else torch.as_tensor(base_sigmas, dtype=torch.float32, device="cpu")
+    if base.ndim != 1 or base.numel() != infer_steps + 1:
+        raise ValueError("h3_base_sigmas must contain infer_steps + 1 grid points")
+    if not torch.isfinite(base).all() or base[0] != 1 or not (base[:-1] > base[1:]).all() or base[-1] < 0:
+        raise ValueError("h3_base_sigmas must strictly descend from 1 within [0, 1]")
+    sigmas = shift * base / (1.0 + (shift - 1.0) * base)
+    if not (sigmas[:-1] > sigmas[1:]).all():
+        raise ValueError("MiniMax-H3 V100 sigmas collapse after shifting")
+    sigmas = sigmas.to(device)
+    return sigmas, 1.0 - sigmas[:-1]
+
+
 def _layout_to_device(layout: MiniMaxH3PackedSequence, device) -> MiniMaxH3PackedSequence:
     return replace(
         layout,
@@ -65,10 +81,22 @@ class MiniMaxH3Scheduler(BaseScheduler):
         if self.scheduler_type not in {"reference_blend", "euler", "lcm"}:
             raise ValueError(f"Unknown MiniMax-H3 scheduler_type: {self.scheduler_type!r}")
         sigmas = config.get("distilled_sigma_values")
+        make_schedule = _make_schedule
+        if config.get("h3_v100_fp16", False):
+            legacy_sigmas = config.get("h3_base_sigmas")
+            if legacy_sigmas is not None:
+                sigmas = legacy_sigmas
+                make_schedule = _make_v100_schedule
+                self.infer_steps = len(sigmas) - 1
+            elif sigmas is None:
+                make_schedule = _make_v100_schedule
+                self.infer_steps -= 1
+            if "h3_step_update" in config:
+                self.scheduler_type = {"reference_blend": "reference_blend", "training_euler": "euler"}[config["h3_step_update"]]
         if self.scheduler_type == "lcm" and sigmas is None:
             raise ValueError("MiniMax-H3 lcm requires distilled_sigma_values")
-        self.video_sigmas, self.video_timesteps = _make_schedule(self.infer_steps, self.video_shift, AI_DEVICE, sigmas)
-        self.audio_sigmas, self.audio_timesteps = _make_schedule(self.infer_steps, self.audio_shift, AI_DEVICE, sigmas)
+        self.video_sigmas, self.video_timesteps = make_schedule(self.infer_steps, self.video_shift, AI_DEVICE, sigmas)
+        self.audio_sigmas, self.audio_timesteps = make_schedule(self.infer_steps, self.audio_shift, AI_DEVICE, sigmas)
         self.clear()
 
     @cached_property

@@ -8,6 +8,7 @@ from lightx2v.utils.envs import GET_DTYPE
 class MiniMaxH3PostInfer:
     def __init__(self, config):
         self.config = config
+        self.h3_adaln_curve = bool(config.get("h3_adaln_curve", False))
 
     def set_scheduler(self, scheduler):
         self.scheduler = scheduler
@@ -19,7 +20,8 @@ class MiniMaxH3PostInfer:
             # norm_out.linear result. Mirror changes there and regenerate caches.
             if pre_infer_out.temb is None:
                 raise RuntimeError("MiniMax-H3 final-norm modulation is missing")
-            modulation = weights.norm_out_linear.apply(F.silu(pre_infer_out.temb).to(GET_DTYPE()))
+            adaln_input = pre_infer_out.temb if self.h3_adaln_curve else F.silu(pre_infer_out.temb).to(GET_DTYPE())
+            modulation = weights.norm_out_linear.apply(adaln_input)
         shift, scale = modulation.chunk(2, dim=-1)
         indices = pre_infer_out.timestep_indices
         hidden_states = weights.norm_out.apply(hidden_states)
