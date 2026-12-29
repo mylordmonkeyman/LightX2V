@@ -1,5 +1,8 @@
+from time import perf_counter
+
 import torch
 import torch.nn.functional as F
+from loguru import logger
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
@@ -113,16 +116,46 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             # GPU expert cache: this is a deliberately simple reference path.
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
+            profile = self.config.get("lingbot_profile_block_staging", False)
+            copy_seconds = bind_seconds = compute_seconds = 0.0
+            staged_bytes = 0
             with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
                 for block_idx, cpu_weights in enumerate(block_weights.cpu_reference_blocks):
+                    if profile:
+                        # Isolate transfer time from work queued by pre-infer.
+                        torch.cuda.synchronize(hidden_states.device)
+                        staged_bytes += sum(t.numel() * t.element_size() for t in cpu_weights.values())
+                        start = perf_counter()
                     block = LingBotVideoBlockWeights(block_idx, self.config)
+                    if profile:
+                        bind_seconds += perf_counter() - start
+                        start = perf_counter()
                     device_weights = {name: tensor.to(hidden_states.device) for name, tensor in cpu_weights.items()}
+                    if profile:
+                        torch.cuda.synchronize(hidden_states.device)
+                        copy_seconds += perf_counter() - start
+                        start = perf_counter()
                     block.load(device_weights)
                     del device_weights
+                    if profile:
+                        torch.cuda.synchronize(hidden_states.device)
+                        bind_seconds += perf_counter() - start
+                        start = perf_counter()
                     hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
                     # Ensure no kernel still reads the ephemeral GPU weights.
                     torch.cuda.synchronize(hidden_states.device)
+                    if profile:
+                        compute_seconds += perf_counter() - start
                     del block
+            if profile:
+                logger.info(
+                    "LingBot staging profile: blocks={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}",
+                    len(block_weights.cpu_reference_blocks),
+                    staged_bytes / 2**30,
+                    copy_seconds,
+                    bind_seconds,
+                    compute_seconds,
+                )
             return hidden_states
         for block_idx, block in enumerate(block_weights.blocks):
             hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
