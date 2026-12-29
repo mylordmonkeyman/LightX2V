@@ -1,0 +1,65 @@
+{
+    "caption": {
+        "comprehensive_description": {
+            "scene_content_description": "A single continuous photorealistic cinematic shot of one woman with long brown hair, wearing a white linen shirt and blue jeans, walking through a tropical market. Her identity, facial features, body and clothing remain consistent throughout. Background shoppers stay behind her and never overlap or obscure her body.",
+            "camera_movement_description": "Very slow, smooth backward camera tracking at a leisurely walking pace. Subtle natural parallax. Real-time footage, no accelerated motion."
+        },
+        "camera_info": {
+            "color": "Warm, vibrant natural colors",
+            "frame_size": "Medium",
+            "shot_type_angle": "Eye level",
+            "lens_size": "Medium",
+            "composition": "Centered subject",
+            "lighting": "Soft sunlight",
+            "lighting_type": "Natural light"
+        },
+        "world_knowledge": [],
+        "prominent_elements": [
+            {
+                "name": "woman",
+                "description": "A woman with long brown hair walking through the market.",
+                "actions": [
+                    {
+                        "timestamp": "[0.0s - 2.0s]",
+                        "action": "Walks leisurely toward the camera, taking only two relaxed steps over two seconds, with gentle arm swings and subtle hair movement."
+                    }
+                ],
+                "location": "Center foreground",
+                "relative_size": "large",
+                "shape_and_color": "Natural human proportions",
+                "texture": "Realistic skin, hair and fabric",
+                "appearance_details": "Long brown hair moving naturally with each step",
+                "relationship": "Walking among shoppers",
+                "orientation": "Facing generally toward the camera",
+                "pose": "Natural upright walking posture",
+                "expression": "Relaxed natural smile",
+                "clothing": "White linen shirt and blue jeans",
+                "is_cluster": false,
+                "number_of_objects": "1"
+            },
+            {
+                "name": "market shoppers and vendors",
+                "description": "People shopping and working at colorful tropical fruit stalls.",
+                "actions": [
+                    {
+                        "timestamp": "[0.0s - 2.0s]",
+                        "action": "Background shoppers move slowly and naturally, with some standing still while browsing fruit."
+                    }
+                ],
+                "location": "Background and sides",
+                "relative_size": "medium",
+                "shape_and_color": "Varied natural appearances",
+                "texture": "Photorealistic",
+                "appearance_details": "Independently moving pedestrians",
+                "relationship": "Surrounding the main subject",
+                "orientation": "Various directions",
+                "pose": "Walking and working",
+                "expression": "Natural",
+                "clothing": "Varied casual clothing",
+                "is_cluster": true,
+                "number_of_objects": "multiple"
+            }
+        ]
+    },
+    "duration": 2
+}
