@@ -1044,26 +1044,34 @@ class TorchExpertLoopFusedMoE(_TorchFusedMoE):
             dtype=permuted_input.dtype,
             device=permuted_input.device,
         )
+        # These properties reconstruct tuples of registered tensors. Resolve
+        # each once per call, not once per expert, while retaining the same
+        # expert ordering and GEMM/activation operations.
+        fc1_weights = self.fc1_weights
+        fc2_weights = self.fc2_weights
+        fc1_biases = self.fc1_biases
+        fc2_biases = self.fc2_biases
+        fc1_gate_weights = self.fc1_gate_weights if self.split_swiglu else ()
         start = 0
         for expert_idx, count in enumerate(counts.cpu().tolist()):
             end = start + count
             if count:
                 expert_input = permuted_input[start:end]
-                fc1_bias = self.fc1_biases[expert_idx]
+                fc1_bias = fc1_biases[expert_idx]
                 if fc1_bias is None:
-                    projected = torch.mm(expert_input, self.fc1_weights[expert_idx].t())
+                    projected = torch.mm(expert_input, fc1_weights[expert_idx].t())
                 else:
-                    projected = torch.addmm(fc1_bias, expert_input, self.fc1_weights[expert_idx].t())
+                    projected = torch.addmm(fc1_bias, expert_input, fc1_weights[expert_idx].t())
                 gate = None
                 if self.split_swiglu:
-                    gate = torch.mm(expert_input, self.fc1_gate_weights[expert_idx].t())
+                    gate = torch.mm(expert_input, fc1_gate_weights[expert_idx].t())
                 projected = self._activate(projected, gate)
                 destination = permuted_output[start:end]
-                fc2_bias = self.fc2_biases[expert_idx]
+                fc2_bias = fc2_biases[expert_idx]
                 if fc2_bias is None:
-                    torch.mm(projected, self.fc2_weights[expert_idx].t(), out=destination)
+                    torch.mm(projected, fc2_weights[expert_idx].t(), out=destination)
                 else:
-                    torch.addmm(fc2_bias, projected, self.fc2_weights[expert_idx].t(), out=destination)
+                    torch.addmm(fc2_bias, projected, fc2_weights[expert_idx].t(), out=destination)
             start = end
         return permuted_output
 
