@@ -789,3 +789,38 @@ Use a four-minute external timeout, idle GPU and the existing 200 W
 configuration. Replay only; no video or model load. GPU execution
 pending. Local lint, compilation and host pointer-layout checks do
 not establish CUDA correctness.
+
+### Phase 15B result — reject this grouped implementation
+
+Archive `performance-phase15b-grouped-20261230-221723.zip`, commit
+`323ae87d1de0c482730e321330fbd43747c483e1`, actual cuBLAS 12.8.5.
+Variable-M grouped GEMM executes on SM70, but the median was
+44.679 ms versus 41.502 ms baseline (+7.66% latency). Allocated
+peak 4759.521 versus 4842.271 MiB; reserved peak 5590 versus
+4896 MiB. Finite but not exact: 18,917,132 of 42,795,008 elements
+differ, max absolute error 0.25, RMSE 0.0013823. Do not integrate.
+This tests the library's grouped API, not a specialized persistent
+SM70 Tensor Core kernel.
+
+### Phase 15C — native fused weighted gather (replay-only pilot)
+
+Retain the existing expert loop. Its combine scatters the
+167,168 x 2048 FP16 output to route order, converts it to FP32,
+and then computes the weighted sum. For this capture, the
+unnecessary full-size FP16 and FP32 intermediates total about
+1.91 GiB (exclusive of existing expert output). Replace them in
+a standalone replay with a CUDA permutation-inverse kernel and
+a weighted gather kernel. Read FP16 half2, multiply/accumulate
+in FP32, round only the output to FP16. No atomics; one block per
+token. Check four explicit FP32 reduction orders against the
+actual captured output rather than presuming cuBLAS BMM parity.
+Restrict the pilot to hidden 2048 and top-8. Compare combine-only
+and full routed-call medians and peaks, selecting fastest exact
+mode first (or fastest finite mode for diagnostic purposes only).
+No production path, video or residency change in this phase.
+
+Build via local CUDA toolkit targeting sm_70, no additional
+dependencies or model load. Use same-stream scratch allocation
+and four-minute external timeout. The local development
+environment has no nvcc or GPU; compilation and CUDA numerical
+verification are pending on mdsserver.
