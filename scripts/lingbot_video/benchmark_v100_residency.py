@@ -178,6 +178,23 @@ def gate_vae_cache_trim(previous, control_identity, sample):
         raise RuntimeError("Control run used another GPU")
 
 
+def gate_double_host(previous, control_identity, sample):
+    if (
+        not previous
+        or not previous.get("accepted")
+        or previous.get("diagnostic_timing_not_comparable")
+        or previous.get("decoded_sha256") != ANCHOR
+        or previous.get("resident_blocks") != 18
+        or previous.get("commit") != "4a4b9fc26f7b477b2933921f5c91cd98eda989b0"
+    ):
+        raise RuntimeError("Provide accepted Phase 15F 18-resident cache-trim control")
+    for key in ("workload", "timing_only", "cpu_affinity", "boot_id", "native_combine_library_sha256"):
+        if previous.get(key) != control_identity[key]:
+            raise RuntimeError(f"Control run mismatch: {key}")
+    if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
+        raise RuntimeError("Control run used another GPU")
+
+
 def parse_vae_cache_boundary(log):
     fields = ("driver_used_mib", "allocated_mib", "reserved_mib", "peak_allocated_mib", "peak_reserved_mib")
     pattern = r"LingBot VAE cache boundary: stage=(\w+)" + "".join(rf", {field}=(\d+)" for field in fields)
@@ -211,17 +228,22 @@ def stage_times(log):
     return result
 
 
-def validate_log(log, count, timing_only, packed=False, native_combine=False):
+def validate_log(log, count, timing_only, packed=False, native_combine=False, double_host=False):
     if "eager 1CatRT (vendored kernel)" not in log or "LingBot VAE mixed precision: FP16 decoder Conv3d" not in log:
         raise RuntimeError("Expected vendored attention and mixed VAE not confirmed")
     if f"LingBot reference residency: count={count}," not in log:
         raise RuntimeError("Requested residency not confirmed")
-    if packed and ("LingBot packed reference staging: one pinned block, two reusable device slots" not in log or (not timing_only and log.count("LingBot packed staging profile:") != 4)):
+    host_label = "two pinned blocks" if double_host else "one pinned block"
+    if packed and (f"LingBot packed reference staging: {host_label}, two reusable device slots" not in log or (not timing_only and log.count("LingBot packed staging profile:") != 4)):
         raise RuntimeError("Packed staging backend not confirmed")
     if native_combine:
         calls = [int(x) for x in re.findall(r"LingBot native SM70 weighted combine cumulative calls: (\d+)", log)]
         if "LingBot native SM70 weighted combine active" not in log or len(calls) != 4 or not all(b > a for a, b in zip([0] + calls, calls)):
             raise RuntimeError("Native SM70 weighted combine not confirmed across four steps")
+    if double_host:
+        speculative = [int(x) for x in re.findall(r"LingBot double host profile: speculative_packs=(\d+)", log)]
+        if speculative != [47] + [47 - count] * 3:
+            raise RuntimeError(f"Unexpected double host speculative pack counts: {speculative}")
     times = stage_times(log)
     if len(times.get("infer_main", [])) != 4 or any(len(times.get(key, [])) != 1 for key in ("Run DiT", "Run VAE Decoder", "Total Cost")):
         raise RuntimeError("Missing or unexpected stage timings")
@@ -298,7 +320,10 @@ def main():
     parser.add_argument("--capture-moe", action="store_true", help="Phase 15 one-block real routed expert capture, separate local PT file")
     parser.add_argument("--native-combine", action="store_true", help="Phase 15D/E packed 16/18-resident native weighted combine pilot")
     parser.add_argument("--trim-vae-cache", action="store_true", help="Phase 15F same-count test: release unused PyTorch CUDA cache before VAE decoding")
+    parser.add_argument("--double-host", action="store_true", help="Phase 16A two pinned host buffers and speculative host packing at fixed residency")
     args = parser.parse_args()
+    if args.double_host and not args.trim_vae_cache:
+        parser.error("Double host test requires the validated 18-resident cache-trim configuration")
     if args.trim_vae_cache and (not args.native_combine or args.resident != 18):
         parser.error("Pre-VAE cache trim requires the validated packed 18-resident native combine configuration")
     if args.native_combine and (not args.packed or args.resident not in {16, 18} or args.timing_only or args.capture_moe):
@@ -337,6 +362,10 @@ def main():
     if args.trim_vae_cache:
         config["lingbot_trim_cache_before_vae"] = True
         identity["workload"] = fingerprint(config, request)
+    double_host_control_identity = dict(identity)
+    if args.double_host:
+        config["lingbot_reference_double_host"] = True
+        identity["workload"] = fingerprint(config, request)
     previous = json.loads(args.previous.read_text()) if args.previous else None
     if inspect_video(phase12 / "vendored-onecat.mp4") != ANCHOR:
         raise RuntimeError("Phase 12 video failed decoded RGB24 anchor hash")
@@ -350,7 +379,9 @@ def main():
     assert_device(gpu)
     if gpu_pids() or gpu["used"] > 1024:
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
-    if args.trim_vae_cache:
+    if args.double_host:
+        gate_double_host(previous, double_host_control_identity, gpu)
+    elif args.trim_vae_cache:
         gate_vae_cache_trim(previous, native_control_identity, gpu)
     elif args.native_combine and args.resident == 16:
         gate_native_combine(previous, control_identity, gpu)
@@ -360,7 +391,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_path = out.with_name(out.name + "-moe.pt") if args.capture_moe else None
@@ -431,7 +462,7 @@ def main():
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
-        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine))
+        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host))
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
         if capture_path is not None:

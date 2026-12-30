@@ -941,3 +941,43 @@ Compare against Phase 15E with the same CUDA binary, GPU, boot,
 affinity, workload and 200 W cap. Validate exact decoded hash
 and collect boundary logs plus decoder peak stats. No new
 free-memory cutoff or default behavior change.
+
+### Phase 15F result — cache trim accepted
+
+Archive `performance-phase15f-r18-profile-20261230-225738.zip`,
+commit `4a4b9fc26f7b477b2933921f5c91cd98eda989b0`. Exact hash;
+DiT 34.634 s, VAE 7.279 s, total 78.214 s (load varied).
+Driver peak 29812 vs 32162 MiB, minimum sampled free 2956 MiB.
+At boundary driver used 29811 -> 685 MiB in 0.166 s; live
+allocated 197 MiB unchanged. VAE peak allocated/reserved
+8480/10836 MiB. Retain explicit opt-in cache trim for next
+tests; no speedup asserted. Whole-run memory now peaks in DiT.
+
+## Phase 16A — double pinned host buffers with real CPU lookahead
+
+Use the same 18-resident native-combine/trim control. A second
+pinned host slot alone would not overlap packing and DMA: the
+original take waits for its DMA before queueing the next block.
+Instead, retain the single worker; after enqueuing the requested
+GPU copy it speculatively packs the next nonresident block into
+the alternate pinned host slot. Only enqueue its GPU copy when
+the main loop requests it, keeping the existing two GPU slots,
+one GPU lookahead, resident allocations and compute completion
+events unchanged. Per-host-slot copy events guard overwrites;
+join worker and synchronize streams before destruction or reuse,
+including error paths. Host pinned allocation increases by about
+1.166 GiB, no deliberate increase in VRAM. Record speculative
+pack counts and host-reuse wait; compare exposed wait/worker wait,
+DiT time, driver peak and exact video output. No NUMA binding
+change yet; test separately.
+
+```bash
+PYTHONPATH="$PWD" CUDA_VISIBLE_DEVICES=0 python scripts/lingbot_video/test_v100_packed_staging.py
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host \
+ --previous reference-results/performance-phase15f-r18-profile-20261230-225738/summary.json
+```
+
+Smoke test both one and two host slots across four passes,
+resident/streamed GPU pointers, exact weights/strides, injected
+failure and reuse. Local GPU unavailable; run smoke before the
+full video. Keep existing defaults.

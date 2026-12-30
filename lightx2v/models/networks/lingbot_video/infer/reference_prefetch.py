@@ -26,6 +26,13 @@ class ReferenceBlockPrefetch:
         self.slot_users = {}
         self.free_events = {}
         self.packed_bytes = 0
+        self.double_host = packed is not None and len(packed.hosts) == 2
+        if self.double_host and not threaded:
+            raise ValueError("Double host staging requires threaded prefetch")
+        self.prepared = None
+        self.host_events = {}
+        self.host_reuse_wait_seconds = 0.0
+        self.speculative_packs = 0
         if packed is not None:
             self.copy_stream.wait_stream(self.compute_stream)
         self.pending = None
@@ -42,6 +49,9 @@ class ReferenceBlockPrefetch:
     def queue_next(self):
         if self.pending is not None:
             return
+        if self.double_host:
+            self._queue_double_host()
+            return
         index = next(self.indices, None)
         if index is None:
             return
@@ -49,6 +59,36 @@ class ReferenceBlockPrefetch:
             self.pending = self._pack_and_copy(index)
         else:
             self.pending = self.executor.submit(self._worker_copy, index)
+
+    def _queue_double_host(self):
+        # The single worker enqueues current DMA, then packs the next block
+        # into the other host slot while DMA runs. Only queue its GPU copy
+        # when the main loop asks for it, preserving the two-device-slot
+        # ownership contract and one GPU lookahead.
+        if self.prepared is None:
+            index = next(self.indices, None)
+            if index is None:
+                return
+            slot, prepared = 0, None
+        else:
+            index, slot, prepared = self.prepared
+            self.prepared = None
+        self.pending = self.executor.submit(self._worker_double_copy, index, slot, prepared)
+        next_index = next(self.indices, None)
+        if next_index is not None:
+            next_slot = 1 - slot
+            future = self.executor.submit(self._worker_prepack, next_index, next_slot)
+            self.prepared = (next_index, next_slot, future)
+            self.speculative_packs += 1
+
+    def _worker_prepack(self, index, host_slot):
+        with torch.cuda.device(self.device), torch.inference_mode(self.inference_mode), torch.no_grad():
+            return self._pack_host(index, host_slot)
+
+    def _worker_double_copy(self, index, host_slot, prepared):
+        with torch.cuda.device(self.device), torch.inference_mode(self.inference_mode), torch.no_grad():
+            host = self._pack_host(index, host_slot) if prepared is None else prepared.result()
+            return self._packed_copy(index, host_slot, host)
 
     def _worker_copy(self, index):
         # Device selection and inference/grad modes are thread-local.
@@ -85,11 +125,23 @@ class ReferenceBlockPrefetch:
         self.last_ready = ready
         return index, weights, ready
 
-    def _packed_copy(self, index):
-        source = self.cpu_blocks[index]
+    def _pack_host(self, index, host_slot):
+        if host_slot in self.host_events:
+            start = perf_counter()
+            self.host_events[host_slot].synchronize()
+            self.host_reuse_wait_seconds += perf_counter() - start
         start = perf_counter()
-        host = self.packed.pack(index, source)
+        host = self.packed.pack(index, self.cpu_blocks[index], host_slot)
         self.host_seconds += perf_counter() - start
+        return host
+
+    def _packed_copy(self, index, host_slot=0, host=None):
+        source = self.cpu_blocks[index]
+        if host is None:
+            # Single-host path was already synchronized in _pack_and_copy.
+            start = perf_counter()
+            host = self.packed.pack(index, source)
+            self.host_seconds += perf_counter() - start
         layout = self.packed.layouts[index]
         ready = torch.cuda.Event(enable_timing=self.profile)
         with torch.cuda.stream(self.copy_stream):
@@ -114,6 +166,8 @@ class ReferenceBlockPrefetch:
         if self.profile:
             self.timings.append((begin, ready))
         self.last_ready = ready
+        if self.double_host:
+            self.host_events[host_slot] = ready
         return index, weights, ready
 
     def finish(self, index):
@@ -161,7 +215,7 @@ class ReferenceBlockPrefetch:
             logger.info(
                 "LingBot async profile: transfers={}, pinned_GiB={:.3f}, host_pack_s={:.3f}, DMA_s={:.3f}, ready_wait_s={:.3f}, threaded={}, worker_wait_s={:.3f}",
                 len(self.timings),
-                (self.packed.host.numel() if self.packed is not None else sum(t.numel() * t.element_size() for t in self.host.values())) / 2**30,
+                (sum(t.numel() for t in self.packed.hosts) if self.packed is not None else sum(t.numel() * t.element_size() for t in self.host.values())) / 2**30,
                 self.host_seconds,
                 sum(begin.elapsed_time(end) for begin, end in self.timings) / 1000,
                 self.wait_seconds,
@@ -170,5 +224,8 @@ class ReferenceBlockPrefetch:
             )
         if self.packed is not None and self.profile and exc_type is None:
             logger.info("LingBot packed staging profile: copied_GiB={:.3f}, reusable_slots_GiB={:.3f}", self.packed_bytes / 2**30, sum(t.numel() for t in self.packed.slots) / 2**30)
+        if self.double_host and self.profile and exc_type is None:
+            logger.info("LingBot double host profile: speculative_packs={}, host_reuse_wait_s={:.3f}", self.speculative_packs, self.host_reuse_wait_seconds)
         self.pending = None
+        self.prepared = None
         self.host.clear()

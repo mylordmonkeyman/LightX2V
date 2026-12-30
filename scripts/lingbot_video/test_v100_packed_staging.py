@@ -6,7 +6,7 @@ from lightx2v.models.networks.lingbot_video.infer.reference_packed import Packed
 from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
 
 
-def main():
+def run_test(host_slots):
     if torch.cuda.get_device_capability(0) != (7, 0):
         raise RuntimeError("Expected SM70 GPU")
     blocks = [
@@ -26,8 +26,9 @@ def main():
         raise AssertionError("Overlapping layout accepted")
     layouts = tuple(packed_layout(block) for block in blocks)
     device = torch.device("cuda:0")
-    packed = PackedReferenceStorage(layouts, resident_indices, device)
-    assert packed.host.is_pinned()
+    packed = PackedReferenceStorage(layouts, resident_indices, device, host_slots=host_slots)
+    assert len(packed.hosts) == host_slots and all(host.is_pinned() for host in packed.hosts)
+    assert len({host.data_ptr() for host in packed.hosts}) == host_slots
     residents = {}
     pointers = {slot.data_ptr() for slot in packed.slots}
     for _ in range(4):
@@ -71,7 +72,12 @@ def main():
             assert all(torch.equal(t.cpu(), block[name]) for name, t in weights.items())
             prefetch.compute_stream.synchronize()
             prefetch.finish(i)
-    print("Packed staging SM70 smoke test passed")
+    print(f"Packed staging SM70 smoke test passed: host_slots={host_slots}")
+
+
+def main():
+    for slots in (1, 2):
+        run_test(slots)
 
 
 if __name__ == "__main__":

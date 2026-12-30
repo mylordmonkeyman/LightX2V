@@ -46,6 +46,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.reference_packed = config.get("lingbot_reference_packed_staging", False)
         if self.reference_packed and (not self.reference_prefetch or not count):
             raise ValueError("Packed staging pilot requires async reference prefetch and positive static residency")
+        self.reference_double_host = config.get("lingbot_reference_double_host", False)
+        if self.reference_double_host and (not self.reference_packed or not self.reference_threaded_prefetch):
+            raise ValueError("Double host staging requires packed threaded prefetch")
         self.reference_packed_storage = None
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
@@ -318,8 +321,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 )
 
             if self.reference_packed and self.reference_packed_storage is None:
-                self.reference_packed_storage = PackedReferenceStorage(layouts, resident_indices, hidden_states.device)
-                logger.info("LingBot packed reference staging: one pinned block, two reusable device slots")
+                self.reference_packed_storage = PackedReferenceStorage(layouts, resident_indices, hidden_states.device, host_slots=2 if self.reference_double_host else 1)
+                if self.reference_double_host:
+                    logger.info("LingBot packed reference staging: two pinned blocks, two reusable device slots")
+                else:
+                    logger.info("LingBot packed reference staging: one pinned block, two reusable device slots")
             prefetch_context = (
                 ReferenceBlockPrefetch(cpu_blocks, residents, hidden_states.device, profile, threaded=self.reference_threaded_prefetch, packed=self.reference_packed_storage)
                 if self.reference_prefetch

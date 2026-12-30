@@ -36,24 +36,29 @@ def allocate_bytes(size, device, pinned=False):
 
 
 class PackedReferenceStorage:
-    """One pinned host block and two GPU slots, retained across DiT passes.
+    """One or two pinned host blocks and two GPU slots, retained across DiT passes.
 
     Resident blocks receive independent allocations and never alias a slot.
     A pass owns the stream/event metadata; exit synchronizes before reuse.
     """
 
-    def __init__(self, layouts, resident_indices, device):
+    def __init__(self, layouts, resident_indices, device, host_slots=1):
         self.layouts = layouts
         self.resident_indices = frozenset(resident_indices)
         self.device = device
-        self.host = allocate_bytes(max(layout.nbytes for layout in self.layouts), "cpu", pinned=True)
+        if host_slots not in (1, 2):
+            raise ValueError("Packed staging supports one or two pinned host slots")
+        self.hosts = [allocate_bytes(max(layout.nbytes for layout in self.layouts), "cpu", pinned=True) for _ in range(host_slots)]
+        self.host = self.hosts[0]
         streamed = max((layout.nbytes for i, layout in enumerate(self.layouts) if i not in self.resident_indices), default=0)
         self.slots = [allocate_bytes(streamed, device) for _ in range(2)] if streamed else []
         # Initialize padding once. Individual views fill only tensor bytes.
-        self.host.zero_()
+        for host in self.hosts:
+            host.zero_()
 
-    def pack(self, index, weights):
+    def pack(self, index, weights, host_slot=0):
         layout = self.layouts[index]
-        for name, view in packed_views(layout, self.host, weights).items():
+        host = self.hosts[host_slot]
+        for name, view in packed_views(layout, host, weights).items():
             view.copy_(weights[name])
-        return self.host.narrow(0, 0, layout.nbytes)
+        return host.narrow(0, 0, layout.nbytes)

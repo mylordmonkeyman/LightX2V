@@ -119,6 +119,15 @@ class ResidencyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bench.parse_vae_cache_boundary(log.replace("after_decode", "after_trim"))
 
+    def test_double_host_same_count_gate(self):
+        identity = dict(workload="trimmed", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="binary")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(identity, accepted=True, decoded_sha256=bench.ANCHOR, resident_blocks=18, commit="4a4b9fc26f7b477b2933921f5c91cd98eda989b0", gpu_uuid="GPU-test", gpu_total_mib=32768)
+        bench.gate_double_host(previous, identity, gpu)
+        for changed in ({"resident_blocks": 16}, {"native_combine_library_sha256": "other"}, {"workload": "other"}, {"accepted": False}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_double_host(dict(previous, **changed), identity, gpu)
+
     def test_launcher_only_revision(self):
         old, new = "a" * 40, "b" * 40
         with patch.object(bench, "command", side_effect=[old, "scripts/lingbot_video/benchmark_v100_residency.py\ndocs/lingbot_v100_performance.md"]):
@@ -149,6 +158,12 @@ class ResidencyTests(unittest.TestCase):
         bench.validate_log(native_log, 14, False, packed=True, native_combine=True)
         with self.assertRaisesRegex(RuntimeError, "Native SM70 weighted combine"):
             bench.validate_log(packed_log, 14, False, packed=True, native_combine=True)
+        double_log = native_log.replace("one pinned block", "two pinned blocks") + "".join(
+            f"LingBot double host profile: speculative_packs={count}, host_reuse_wait_s=0.000\n" for count in (47, 33, 33, 33)
+        )
+        bench.validate_log(double_log, 14, False, packed=True, native_combine=True, double_host=True)
+        with self.assertRaisesRegex(RuntimeError, "Unexpected double host"):
+            bench.validate_log(double_log.replace("speculative_packs=33", "speculative_packs=32"), 14, False, packed=True, native_combine=True, double_host=True)
         for bad in (log.replace("transferred=34", "transferred=36"), log.replace("vendored kernel", "fallback"), log.replace("process_peak_reserved_GiB", "missing")):
             with self.assertRaises(RuntimeError):
                 bench.validate_log(bad, 14, False)
