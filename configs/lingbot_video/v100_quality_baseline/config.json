@@ -5,6 +5,7 @@
     "sample_guide_scale": 1.0,
     "enable_cfg": false,
     "attn_type": "torch_sdpa",
+    "lingbot_attention_layout": "native",
     "moe_backend": "torch_expert_loop",
     "cpu_offload": true,
     "lingbot_video_reference_offload": true,
