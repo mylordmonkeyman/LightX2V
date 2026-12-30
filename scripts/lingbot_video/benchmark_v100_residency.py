@@ -100,13 +100,38 @@ def fingerprint(config, request):
     return hashlib.sha256(json.dumps([compared, request], sort_keys=True).encode()).hexdigest()
 
 
+def same_inference_revision(previous, current):
+    if previous == current:
+        return True
+    # Permit continuing a sweep after launcher/test/diary-only changes.
+    # No model, kernel, configuration, platform or dependency changes.
+    if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (previous, current)):
+        return False
+    allowed = {
+        "scripts/lingbot_video/benchmark_v100_residency.py",
+        "scripts/lingbot_video/test_benchmark_v100_residency.py",
+        "docs/lingbot_v100_performance.md",
+    }
+    git = ("git", "-C", str(ROOT))
+    try:
+        if command(*git, "merge-base", previous, current) != previous:
+            return False
+        changed = set(command(*git, "diff", "--no-renames", "--name-only", previous, current, "--").splitlines())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return changed <= allowed
+
+
 def gate_candidate(count, previous, identity, sample):
     if count == 12:
         return
     if not previous or not previous.get("accepted") or previous.get("decoded_sha256") != ANCHOR or previous.get("resident_blocks") != count - 2:
         raise RuntimeError("Provide the accepted immediately preceding count's summary.json")
     for key, value in identity.items():
-        if previous.get(key) != value:
+        if key == "commit":
+            if not same_inference_revision(previous.get(key), value):
+                raise RuntimeError("Previous run inference revision differs")
+        elif previous.get(key) != value:
             raise RuntimeError(f"Previous run mismatch: {key}")
     if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
         raise RuntimeError("Previous run used another GPU")
@@ -216,10 +241,8 @@ def main():
     parser.add_argument("--previous", type=Path, help="Accepted summary.json from the preceding count")
     parser.add_argument("--phase12", type=Path, default=ROOT / "reference-results/performance-phase12")
     parser.add_argument("--timing-only", action="store_true", help="Disable both block/component profiles; use matched control")
-    parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging pilot, 12 residents only")
+    parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging; higher counts require an accepted previous run")
     args = parser.parse_args()
-    if args.packed and args.resident != 12:
-        parser.error("First packed staging pilot requires 12 residents")
     phase12 = args.phase12.resolve()
     original_log = (phase12 / "combined.log").read_text()
     request = phase12_request(original_log)

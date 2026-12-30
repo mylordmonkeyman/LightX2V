@@ -45,6 +45,21 @@ class ResidencyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bench.gate_candidate(16, previous, identity, gpu)
 
+    def test_launcher_only_revision(self):
+        old, new = "a" * 40, "b" * 40
+        with patch.object(bench, "command", side_effect=[old, "scripts/lingbot_video/benchmark_v100_residency.py\ndocs/lingbot_v100_performance.md"]):
+            self.assertTrue(bench.same_inference_revision(old, new))
+        with patch.object(bench, "command", side_effect=[old, "lightx2v/models/networks/lingbot_video/infer/reference_prefetch.py"]):
+            self.assertFalse(bench.same_inference_revision(old, new))
+        with patch.object(bench, "command", return_value="c" * 40):
+            self.assertFalse(bench.same_inference_revision(old, new))
+        self.assertFalse(bench.same_inference_revision("not-a-sha", new))
+        config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_performance.json").read_text())
+        config["lingbot_vae_fp16_conv3d"] = True
+        a = bench.candidate_config(config, 12, False, packed=True)
+        b = bench.candidate_config(config, 14, False, packed=True)
+        self.assertEqual(bench.fingerprint(a, {}), bench.fingerprint(b, {}))
+
     def test_log_validation(self):
         log = "eager 1CatRT (vendored kernel)\nLingBot VAE mixed precision: FP16 decoder Conv3d\nLingBot reference residency: count=14,\n"
         for label in ("Run DiT", "Run VAE Decoder", "Total Cost"):

@@ -614,3 +614,62 @@ measure the real video and test further shapes and repeated requests.
 Development validation: Python syntax, Ruff and CPU-only benchmark
 harness tests; PyTorch/CUDA absent in the development workspace, so
 the new real-device storage test and inference are not yet run.
+
+### Phase 14A — packed staging V100 result (2026-12-30)
+
+Archive `performance-phase14-r12-profile-20261230-213913.zip` (commit
+`054cbd96e5b42e7ac59ce57069ec6912cd4f9d37`). Compared both archived
+configs and requests: the only config change is the packed staging flag;
+requests are identical. Independently decoded the candidate: 832x480,
+49 frames, 24fps, yuv420p, RGB24 SHA-256 matches Phase 12/13 exactly.
+
+| Measurement | Phase 13A | Phase 14A |
+| --- | ---: | ---: |
+| DiT s | 37.627 | 38.071 |
+| Total s | 76.905 | 79.177 |
+| Exposed staging take s | 8.562 | 7.462 |
+| DMA event sum s | 18.047 | 17.482 |
+| Host pack sum s | 9.695 | 9.512 |
+| Peak allocated GiB | 23.149 | 23.149 |
+| Peak reserved GiB | 30.604 | 24.014 |
+| Sampled driver peak MiB | 31,784 | 25,222 |
+| Minimum sampled driver free MiB | 984 | 7,546 |
+
+Packed transfer counts 48/36/36/36, logical and physical payload
+approximately 181.910 GiB; two reusable CUDA slots 2.332 GiB. Reserved
+memory across the four passes: 23.291/24.014/24.014/24.014 GiB.
+First-pass initialization includes about 1.565 s creating layouts and
+buffers; CPU/GPU work overlaps, so component durations cannot be
+added. No throughput improvement established from one run, but
+reservation growth is effectively bounded and driver peak fell
+6,562 MiB (20.65%). This is a memory optimization success, not a
+latency win. Peak temperature 57 C and configured power 200 W.
+
+### Phase 14B — packed residency sweep
+
+The recovered memory makes a 14-resident run reasonable. Only benchmark
+harness and diary/test changes are needed: the packed inference path
+already supports arbitrary positive static residency. Enable `--packed`
+with 14/16/18 subject to the existing preceding accepted result and
+projected physical-capacity gate; no artificial runtime free-memory
+cutoff or new workspace margin. The unchanged inference preflight
+still accounts for resident payload, two slots and 6 GiB workspace.
+
+To reuse the accepted 12-resident result, the launcher accepts an
+ancestor revision only when the effective Git diff is limited to
+this launcher, its CPU harness tests and the performance diary.
+All workload, GPU, boot, affinity, profiling and pixel parity
+requirements remain. If the machine rebooted or a runtime file changed,
+repeat the lower-count control. Run 14 first and assess before 16.
+Do not automatically sweep to 18 or make packed staging the default.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 14 --packed \
+  --previous reference-results/performance-phase14-r12-profile-20261230-213913/summary.json
+```
+
+Expected H2D block transfers 48/34/34/34 (150 total), saving about
+7 GiB versus 12 residents. Projected driver peak from 12 plus two
+1200 MiB blocks is 27,622 MiB, before actual allocator dynamics.
+Measure real peak and latency; nothing guarantees that higher residency
+will improve throughput when overlapping DMA with current compute.
