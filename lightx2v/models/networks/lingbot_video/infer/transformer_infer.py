@@ -42,11 +42,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_layout = config.get("lingbot_attention_layout", "native")
         self.probe_attention = config.get("lingbot_probe_attention", False)
         self.attention_probed = False
+        self.attention_capture_path = config.get("lingbot_attention_capture_path")
+        self.attention_captured = False
         if self.probe_attention and self.attention_layout != "native":
             raise ValueError("LingBot attention probe requires the native reference layout")
         if self.attention_layout not in {"native", "head_major", "chunk4096", "chunk8192"}:
             raise ValueError("Unsupported LingBot attention layout")
-        if (self.probe_attention or self.attention_layout != "native") and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
+        if (self.probe_attention or self.attention_capture_path or self.attention_layout != "native") and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot attention layout experiments require reference CPU offload")
         if self.profile_components and not config.get("lingbot_video_reference_offload", False):
             raise ValueError("LingBot component profiling requires reference offload")
@@ -78,6 +80,21 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if self.probe_attention and not self.attention_probed:
             self.attention_probed = True
             probe_dense_attention(q, k, v, hidden_states)
+        if self.attention_capture_path and not self.attention_captured:
+            self.attention_captured = True
+            # Diagnostic only: keep production attention untouched and save
+            # exact post-RoPE operands for replay in a separate environment.
+            torch.cuda.synchronize(q.device)
+            torch.save(
+                {
+                    "q": q.detach().cpu().contiguous(),
+                    "k": k.detach().cpu().contiguous(),
+                    "v": v.detach().cpu().contiguous(),
+                    "reference": hidden_states.detach().cpu().contiguous(),
+                },
+                self.attention_capture_path,
+            )
+            logger.info("LingBot attention operands saved: {}", self.attention_capture_path)
         return weights.attn.to_out.apply(hidden_states.to(dtype=self.compute_dtype))
 
     def _dense_mlp(self, weights, hidden_states):

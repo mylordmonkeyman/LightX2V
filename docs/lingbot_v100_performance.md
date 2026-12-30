@@ -142,3 +142,38 @@ Keep phase-3 async staging and the original expert loop. The original async path
 Compare two runs: chunk4096 with the original synchronous host packing, then chunk4096 with threaded packing; both 12 resident blocks, 200 W, no attention probe, same inputs and profile settings. Compare the first run against phase 4 expert-loop native layout and both against original quality video. The threaded variant may lose some performance to CPU/PCIe contention or scheduling and remains opt-in. No numerical or performance claim until physical V100 runs.
 
 Development checks: direct Ruff, syntax and whitespace passed. Mock stream/tensor tests verified 48/36/36/36 transfers with either mode, ordering, single-slot reuse, actual worker thread selection, worker exception propagation and cleanup on compute exceptions. Full pre-commit hook initialization again blocked by GitHub certificate verification. CUDA execution remains untested in this development workspace.
+
+## Phase 6 — V100 result
+
+Archive `lingbot-performance-phase6.zip`, commit `36a9d672c9dee1bcbee5f6ba8e4b886ed70dceec`.
+Both files decode to identical YUV420P SHA256
+`e9c094a0c9a896ac4baeb4292313802437d91930ebd099f58134469259ab8fc3`.
+Chunk4096 synchronous pack: DiT 51.224 s, total 105.351 s.
+Threaded pack: DiT 49.376 s, total 102.516 s (200 W).
+Threaded attention 25.461 s across four steps. Attention remains the largest compute target.
+Threaded pack remains opt-in. Single run each; timing variance not established.
+
+## Phase 7 — external Volta attention replay
+
+No third-party kernels are installed or activated by LightX2V. Optional config
+`lingbot_attention_capture_path` writes the first attention call's actual post-RoPE
+Q/K/V and production output (about 327 MiB for the quality reference) as a trusted,
+local PyTorch file; the generated output is unaffected. Capture time is not a speed
+measurement. The standalone `scripts/lingbot_video/benchmark_v100_attention.py`
+runs synthetic 20896 x 16 x 128 FP16 operands or replays a capture. It compares
+full noncausal attention with efficient SDPA, reports CUDA-event timing and error,
+and supports optional graph replay; run each candidate separately.
+The ai-bond backend imports its dense API only when explicitly requested; other
+kernels can be tested through a module:function adapter with the dense BSHD
+interface. Keep external builds isolated, e.g. an alternate environment or target
+directory, and preserve the baseline PyTorch version. Use full-length K/V for
+all query chunks. A faster synthetic run alone is insufficient for adoption;
+test real inputs and complete four-step video quality with identical settings.
+No CUDA execution or extension ABI compatibility has been validated here.
+
+Candidate sources:
+- https://github.com/ai-bond/flash-attention-v100
+- https://github.com/zhinianqin/flash-attention-v100
+- https://github.com/AlexWortega/flash-attn-volta
+- https://github.com/1CatAI/1CatRT (SM70 noncausal vision attention is particularly relevant)
+- https://github.com/weicj/FlashQLA-SM70-SM75 is linear attention, not a dense replacement.
