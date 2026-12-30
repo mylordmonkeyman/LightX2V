@@ -360,3 +360,37 @@ unavailable module fallback, other hardware/dtypes and explicit SDPA) plus
 mixed-Conv3d input/output dtype tests passed. Full pre-commit could not
 initialize because GitHub hook repository TLS certificate verification failed.
 Physical V100 default selection and full mixed VAE integration remain to be tested.
+
+## Phase 12 — vendor the eager 1CatRT kernel
+
+At the user's request, the previously tested upstream dense SM70 source at
+`547dec64de6f73bc59f0636633664bb7e92a0b03` is included verbatim under
+[third_party/onecatrt](../third_party/onecatrt/README.md). The original
+LICENSE, NOTICE, translation and referenced Apache-2.0 text are preserved;
+the original LightX2V Apache-2.0 license remains unchanged. Correction:
+MITNC-1.0 is not a general noncommercial license; it allows commercial
+use and redistribution subject to its exclusion and notice/flow-down
+conditions. No NVIDIA binaries or unrelated 1CatRT engine files are vendored.
+
+The local compatibility header and C ABI bridge reproduce the previously
+tested standalone build without changes to the kernel. Build once from the
+fork with `CUDA_HOME=/usr/local/cuda-12.9 bash scripts/lingbot_video/build_onecat_attention.sh`.
+The in-tree eager adapter loads the untracked shared library from
+`third_party/onecatrt/build/`; auto mode no longer depends on the old cache,
+`PYTHONPATH` override or site-packages .pth file. If the build is missing or
+cannot be loaded, auto mode warns and selects chunk4096 SDPA. Explicit native,
+chunk4096 and operator-specified external adapters still work.
+
+The original kernel blob SHA-1 and all imported license/notice blob hashes
+were verified byte-for-byte against the pinned upstream revision.
+This packaging change has not yet been compiled or run on the physical V100;
+test with `scripts/lingbot_video/benchmark_v100_attention.py --backend onecat`
+before relying on the measured performance.
+
+Phase 11 measured on the user's V100 at the frozen 49-frame, 832x480,
+24 fps, four-step, CFG disabled, LoRA strength 0.5 settings (seed 20261226,
+slow market prompt). Archive: `lingbot-performance-phase11.zip`.
+Eager 1CatRT, 12 resident blocks, threaded prefetch, FP16 decoder Conv3d
+with FP32 output: DiT 37.835 s, VAE 7.178 s, total 79.328 s.
+This is the reference for the vendored-kernel full generation; the
+Phase 11 external-adapter installation procedure is superseded by Phase 12.
