@@ -338,7 +338,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 self.component_events.clear()
             if profile:
                 logger.info(
-                    "LingBot staging profile: blocks={}, transferred={}, resident_hits={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}, allocated_GiB={:.3f}, process_peak_GiB={:.3f}",
+                    "LingBot staging profile: blocks={}, transferred={}, resident_hits={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}, allocated_GiB={:.3f}, process_peak_GiB={:.3f}, reserved_GiB={:.3f}, process_peak_reserved_GiB={:.3f}",
                     len(cpu_blocks),
                     transferred,
                     resident_hits,
@@ -348,6 +348,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     compute_seconds,
                     torch.cuda.memory_allocated(hidden_states.device) / 2**30,
                     torch.cuda.max_memory_allocated(hidden_states.device) / 2**30,
+                    torch.cuda.memory_reserved(hidden_states.device) / 2**30,
+                    torch.cuda.max_memory_reserved(hidden_states.device) / 2**30,
                 )
             return hidden_states
         for block_idx, block in enumerate(block_weights.blocks):

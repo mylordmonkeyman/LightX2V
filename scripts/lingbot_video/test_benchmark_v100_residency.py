@@ -1,0 +1,72 @@
+"""CPU-only checks for the Phase 13 benchmark harness."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import benchmark_v100_residency as bench
+
+
+class ResidencyTests(unittest.TestCase):
+    def test_frozen_config(self):
+        config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_performance.json").read_text())
+        config["lingbot_vae_fp16_conv3d"] = True
+        control = bench.candidate_config(config, 12, False)
+        candidate = bench.candidate_config(config, 14, False)
+        self.assertEqual({key for key in control if candidate[key] != control[key]}, {"lingbot_reference_resident_blocks"})
+        self.assertEqual(bench.fingerprint(control, {}), bench.fingerprint(candidate, {}))
+        self.assertNotEqual(bench.fingerprint(control, {}), bench.fingerprint(bench.candidate_config(config, 14, True), {}))
+        config["infer_steps"] = 3
+        with self.assertRaises(ValueError):
+            bench.candidate_config(config, 12, False)
+
+    def test_request(self):
+        request = {"size": [480, 832], "num_frames": 49, "seed": 20261226, "negative_prompt": "", "prompt": "exact\njson"}
+        self.assertEqual(bench.phase12_request("prefix Effective request: " + json.dumps(request) + "\nmore"), request)
+        request["num_frames"] = 17
+        with self.assertRaises(ValueError):
+            bench.phase12_request("Effective request: " + json.dumps(request))
+
+    def test_memory_gate(self):
+        identity = {"commit": "a", "boot_id": "test"}
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(identity, accepted=True, resident_blocks=12, decoded_sha256=bench.ANCHOR, gpu_uuid="GPU-test", gpu_total_mib=32768, driver_peak_used_mib=25000, peak_reserved_mib=24500)
+        bench.gate_candidate(12, None, identity, gpu)
+        bench.gate_candidate(14, previous, identity, gpu)
+        for changed in ({"driver_peak_used_mib": 29000}, {"peak_reserved_mib": 29000}, {"accepted": False}, {"decoded_sha256": "bad"}, {"boot_id": "other"}, {"resident_blocks": 10}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_candidate(14, dict(previous, **changed), identity, gpu)
+        with self.assertRaises(RuntimeError):
+            bench.gate_candidate(16, previous, identity, gpu)
+
+    def test_log_validation(self):
+        log = "eager 1CatRT (vendored kernel)\nLingBot VAE mixed precision: FP16 decoder Conv3d\nLingBot reference residency: count=14,\n"
+        for label in ("Run DiT", "Run VAE Decoder", "Total Cost"):
+            log += f"{label} cost 2.3 seconds\n"
+        for count in (48, 34, 34, 34):
+            log += f"infer_main cost 1.2 seconds\nLingBot staging profile: blocks=48, transferred={count}, process_peak_GiB=23.2, process_peak_reserved_GiB=25.5\n"
+        self.assertEqual(bench.validate_log(log, 14, False)["peak_reserved_mib"], 25.5 * 1024)
+        for bad in (log.replace("transferred=34", "transferred=36"), log.replace("vendored kernel", "fallback"), log.replace("process_peak_reserved_GiB", "missing")):
+            with self.assertRaises(RuntimeError):
+                bench.validate_log(bad, 14, False)
+
+    def test_supervision_stops_own_process(self):
+        gpu = dict(name="Tesla V100", uuid="GPU-test", total=32768, used=0, limit=200, persistence="Enabled", temp=40, power=30)
+        process = Mock(pid=123)
+        process.poll.return_value = None
+        with (
+            tempfile.TemporaryDirectory() as path,
+            patch.object(bench.subprocess, "Popen", return_value=process),
+            patch.object(bench, "gpu_sample", return_value=dict(gpu, used=32000)),
+            patch.object(bench, "gpu_pids", return_value=set()),
+            patch.object(bench, "stop_process") as stop,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "less than 2 GiB"):
+                bench.supervised_run(["mock"], Path(path) / "log", Path(path) / "telemetry", gpu)
+            stop.assert_called_once_with(process)
+
+
+if __name__ == "__main__":
+    unittest.main()

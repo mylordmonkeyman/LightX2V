@@ -394,3 +394,86 @@ Eager 1CatRT, 12 resident blocks, threaded prefetch, FP16 decoder Conv3d
 with FP32 output: DiT 37.835 s, VAE 7.178 s, total 79.328 s.
 This is the reference for the vendored-kernel full generation; the
 Phase 11 external-adapter installation procedure is superseded by Phase 12.
+
+## Phase 12 — physical V100 parity (user-supplied excerpt)
+
+The Phase 12 vendored eager 1CatRT and Phase 11 external eager 1CatRT clips
+both decoded to RGB24 SHA-256
+`1365e963baa532486b20acd6b3adabd1f8a6d45248f06c02f97472d46900221d`.
+This is exact decoded-pixel parity for the frozen 49-frame workload.
+The full Phase 12 log was not available to the implementation workspace;
+do not attribute the Phase 11 timings above to Phase 12. The Phase 13
+launcher reads the original Phase 12 log directly on mdsserver and includes
+its stage timings in the next summary.
+
+## Phase 13 — measured residency comparison (pending V100 runs)
+
+The production resident selection, uniform placement, original 6 GiB
+workspace guard, attention, MoE, VAE, sampling and quality defaults are
+unchanged. The existing opt-in block staging profile additionally reports
+current and process-peak CUDA allocator reservation. Driver-wide usage,
+power, persistence and temperature are sampled approximately once per
+second in a separate JSONL trace. Sampled driver peak is a lower bound on
+true instantaneous peak; allocated and reserved memory are not additive.
+
+The single-run launcher `scripts/lingbot_video/benchmark_v100_residency.py`
+copies the actual Phase 12 config and exact logged request. It validates
+the expected source settings and reference decoded hash, sets both profile
+flags consistently, requires eager vendored 1CatRT and mixed VAE log
+markers, checks four DiT timings and expected H2D block counts, and
+requires 832x480/49-frame/24fps H.264/yuv420p decoded RGB24 parity.
+It writes a fresh config, exact request, combined log, telemetry and
+summary plus faststart video in a timestamped directory and ZIP.
+
+Use one supervised invocation at a time from the server worktree:
+
+```bash
+cd /opt/ai/lightx2v-reference
+source /opt/ai/lightx2v-baseline/.venv/bin/activate
+test -s third_party/onecatrt/build/libonecat_dense.so ||
+    CUDA_HOME=/usr/local/cuda-12.9 bash scripts/lingbot_video/build_onecat_attention.sh
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 12
+```
+
+Inspect the resulting summary, telemetry and video before attempting the
+next count. Substitute the actual printed summary path:
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 14 \
+  --previous reference-results/<actual-r12-directory>/summary.json
+```
+
+Then try 16 only if 14 passed, and 18 only if 16 passed with adequate
+reserve. Each candidate requires an accepted preceding count from the
+same boot, GPU, commit, CPU affinity, request and profile configuration.
+The measured driver/allocator peak plus a rounded-up 1200 MiB per
+additional block plus a 2 GiB margin must fit. The original in-process
+guard remains authoritative. The launcher checks the configured 200 W
+limit, idle GPU and absence of competing compute processes, and stops
+its own inference process group on timeout, observed foreign compute
+processes, an observed 2 GiB free-memory breach, temperature at or above
+85 C, monitoring failure or interruption. It never kills foreign jobs
+or retries. These conservative thresholds are pilot operational choices,
+not assurances against OOM, transient thermal/power spikes or reboots.
+If a hard reboot occurs, stop and inspect before restarting; an
+interrupted run cannot produce an accepted summary.
+
+Expected block transfers (first pass, subsequent three passes):
+12: 48/36/36/36; 14: 48/34/34/34; 16: 48/32/32/32;
+18: 48/30/30/30. The corresponding theoretical transfer savings versus
+12 residents are approximately 7, 14 and 21 GiB, not measured latency
+reductions. Choose the fastest safe count rather than the maximum.
+After identifying a promising count, use matched `--timing-only` runs
+with the same sequential gate if additional timing confirmation is
+needed. GPU topology, CPU topology and NUMA capacity are collected for
+a later matched affinity experiment; no new NUMA policy is forced.
+Keep the default config at 12 pending actual measurements.
+
+Development validation: Python compilation, Ruff 0.11.0 lint/format and
+CPU-only harness tests (request/config isolation, previous-result
+identity and memory gates, profile parsing, monitored cleanup). Full
+pre-commit initialization blocked by external GitHub TLS certificate
+verification in the development environment; only the relevant files
+were available via the GitHub connector, not a complete local checkout.
+No physical V100 available here. No Phase 13 speed or peak-memory result
+claimed yet.
