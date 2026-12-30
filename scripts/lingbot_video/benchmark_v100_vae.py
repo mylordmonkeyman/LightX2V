@@ -9,39 +9,17 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from lightx2v.models.video_encoders.hf.lingbot_video.vae import LingBotVideoWanVAE
+from lightx2v.models.video_encoders.hf.lingbot_video.vae import LingBotVideoWanVAE, enable_fp16_decoder_conv3d
 from lightx2v.utils.video_io import save_to_video
-
-
-def fp16_conv_forward(original):
-    """Only Conv3d inputs, weights and math use FP16; return FP32 to the model."""
-    def convert(value):
-        if isinstance(value, torch.Tensor) and value.is_floating_point():
-            return value.to(dtype=torch.float16)
-        return value
-
-    def forward(*args, **kwargs):
-        result = original(*(convert(arg) for arg in args), **{key: convert(value) for key, value in kwargs.items()})
-        return result.float()
-
-    return forward
 
 
 def configure(vae, variant):
     if variant == "fp32-reference":
         return
-    # Convert convolution weights only; preserve every coefficient.
-    nn.utils.convert_conv3d_weight_memory_format(vae.model, torch.channels_last_3d)
     if variant == "fp16-conv3d":
-        count = 0
-        for conv in vae.model.decoder.modules():
-            if isinstance(conv, nn.Conv3d):
-                conv.to(dtype=torch.float16)
-                conv.forward = fp16_conv_forward(conv.forward)
-                count += 1
-        print(f"FP16 decoder Conv3d count={count}", flush=True)
-        if not count:
-            raise RuntimeError("No Conv3d layers to test")
+        print(f"FP16 decoder Conv3d count={enable_fp16_decoder_conv3d(vae.model)}", flush=True)
+    else:
+        nn.utils.convert_conv3d_weight_memory_format(vae.model, torch.channels_last_3d)
 
 
 @torch.inference_mode()
@@ -61,13 +39,15 @@ def main():
     reference = None
     for variant in ("fp32-reference", "fp32-weight-channels-last", "fp16-conv3d"):
         print(f"===== BEGIN {variant} =====", flush=True)
-        vae = LingBotVideoWanVAE({
-            "model_path": args.model_path,
-            "vae_dtype": "FP32",
-            "vae_cpu_offload": True,
-            "vae_channels_last": True,
-            "lingbot_video_reference_offload": True,
-        })
+        vae = LingBotVideoWanVAE(
+            {
+                "model_path": args.model_path,
+                "vae_dtype": "FP32",
+                "vae_cpu_offload": True,
+                "vae_channels_last": True,
+                "lingbot_video_reference_offload": True,
+            }
+        )
         configure(vae, variant)
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -76,7 +56,7 @@ def main():
         torch.cuda.synchronize()
         elapsed = perf_counter() - start
         finite = bool(torch.isfinite(result).all())
-        print(f"variant={variant} decode_seconds={elapsed:.6f} peak_GiB={torch.cuda.max_memory_allocated()/2**30:.3f} shape={tuple(result.shape)} finite={finite}", flush=True)
+        print(f"variant={variant} decode_seconds={elapsed:.6f} peak_GiB={torch.cuda.max_memory_allocated() / 2**30:.3f} shape={tuple(result.shape)} finite={finite}", flush=True)
         if not finite:
             raise RuntimeError("Nonfinite decoded video")
         if reference is None:
