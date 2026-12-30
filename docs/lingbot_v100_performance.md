@@ -51,3 +51,27 @@ Test 12 of 48 blocks first at the frozen target shape. Average block size from p
 Set `lingbot_reference_resident_blocks: 12` in a copied phase-1 config, leaving the saved quality config unchanged. If the preflight rejects this setting or OOM occurs, lower the count (e.g. 8); do not automatically retry or modify the quality reference. Retain power cap and supervise the run given prior unexplained reboots.
 
 Validation: synthetic control-flow tests verified transfer counts for 0/12/48 residents (192/156/48 across four passes), execution order, cache release/rebuild and runner exception cleanup. These checks use mocks, not CUDA; actual peak GPU memory and numerical/visual parity require the next server run. Async event-slot streaming and grouped GEMMs remain subsequent changes.
+
+## Phase 2 — V100 result
+
+Uploaded comparison archive: `lingbot-performance-comparison.zip`. Decoded all 49 frames of the original quality video and both performance outputs to RGB24 (58,705,920 channel values per clip). Phase 1 and phase 2 both match the reference exactly: mean absolute difference 0, maximum difference 0, 100% identical channel values.
+
+| Metric | Quality reference | Phase 1 | Phase 2 |
+| --- | ---: | ---: | ---: |
+| End-to-end seconds | 207.673 | 145.465 | 137.021 |
+| DiT seconds | 137.539 | 90.859 | 82.742 |
+| H2D GiB | — | 223.892 | 181.910 |
+| H2D seconds | — | 50.543 | 42.163 |
+| Compute seconds | — | 39.325 | 39.949 |
+
+Phase 2 transferred 48 blocks on the initial pass and 36 per subsequent pass, exactly as intended. Resident payload 13.993 GiB; process peak allocated 21.983 GiB; resident blocks released before VAE. Phase 2 reduced total time another 5.8% relative to phase 1, or 34.0% relative to the original single-run quality reference. Retain the cold-start caveat above.
+
+## Phase 3 — opt-in one-block lookahead pilot
+
+Enable `lingbot_reference_async_prefetch: true` on the phase-2 configuration (12 resident blocks). The raw dictionary reference path is not compatible with the common mutable weight-module slot manager without a larger adapter change; this focused pilot leaves that integration for later. Copy each next nonresident block into reusable pinned host buffers, enqueue H2D on a dedicated CUDA stream and overlap the transfer with current block execution. One pending GPU dictionary at a time, immutable CPU masters, same module binding and math. Wait for the prior DMA before reusing pinned storage; wait for ready before binding, record compute-stream usage, and synchronize both streams on exit. The VRAM preflight allows two streamed blocks plus the original headroom. No whole-model pinned duplicate, no quantization, no kernel or sampling changes.
+
+Profile interpretation: `LingBot async profile` reports aggregate CPU packing wall time, CUDA-event DMA duration, and exposed ready-wait duration. These overlap with other work and must not be summed as end-to-end latency. In async mode the old staging H2D_s timer measures take/binding-path wall time (including the initial pack), not summed device DMA. Compare total DiT and total time directly. CPU packing may offset DMA overlap; do not assume a speedup. Keep the 200 W cap and the unchanged quality settings.
+
+This pilot is experimental until tested on the V100, including decoded-pixel parity.
+
+Development checks: Python compilation, direct Ruff and diff whitespace checks passed; mocked stream/tensor scheduling verified 48/36/36/36 transfers, ordering and failure cleanup. Full pre-commit initialization again failed GitHub certificate verification. No CUDA hardware in the development workspace; actual DMA overlap, pinned memory use, peak VRAM, speed and parity remain unverified.

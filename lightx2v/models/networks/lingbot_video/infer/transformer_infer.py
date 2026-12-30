@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from time import perf_counter
 
 import torch
@@ -6,6 +7,7 @@ from loguru import logger
 
 from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
 
@@ -27,7 +29,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.init_compile(config)
         count = config.get("lingbot_reference_resident_blocks", 0)
         self.reference_resident_indices = uniform_resident_indices(int(config["depth"]), count)
-        if count and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
+        self.reference_prefetch = config.get("lingbot_reference_async_prefetch", False)
+        if (count or self.reference_prefetch) and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot reference residency requires reference CPU block offload")
         self.reference_resident_blocks = {}
 
@@ -126,8 +129,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
     def infer(self, block_weights, pre_infer_out):
         hidden_states = pre_infer_out.hidden_states
         if self.config.get("cpu_offload", False):
-            # Keep the synchronous reference path; only explicitly selected
-            # immutable blocks survive across passes of this denoising phase.
+            # The synchronous path remains the default; prefetch is opt-in.
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
             profile = self.config.get("lingbot_profile_block_staging", False)
@@ -136,7 +138,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             residents = self.reference_resident_blocks
             resident_indices = self.reference_resident_indices
             cpu_blocks = block_weights.cpu_reference_blocks
-            if resident_indices and not residents:
+            if (resident_indices or self.reference_prefetch) and not residents:
                 # In particular, the text encoder has already been offloaded.
                 sizes = [sum(t.numel() * t.element_size() for t in weights.values()) for weights in cpu_blocks]
                 resident_bytes = sum(sizes[i] for i in resident_indices)
@@ -145,7 +147,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 # Reserve space for the largest streamed block and additional
                 # activations/workspace; this is a preflight, not an OOM guarantee.
                 streamed_bytes = max((size for i, size in enumerate(sizes) if i not in resident_indices), default=0)
-                if resident_bytes + streamed_bytes + 6 * 2**30 > free_bytes:
+                staging_slots = 2 if self.reference_prefetch else 1
+                if resident_bytes + staging_slots * streamed_bytes + 6 * 2**30 > free_bytes:
                     raise RuntimeError("Insufficient free VRAM for requested LingBot resident blocks; lower lingbot_reference_resident_blocks")
                 logger.info(
                     "LingBot reference residency: count={}, indices={}, resident_GiB={:.3f}, free_GiB={:.3f}",
@@ -155,38 +158,52 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     free_bytes / 2**30,
                 )
 
-            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            prefetch_context = ReferenceBlockPrefetch(cpu_blocks, residents, hidden_states.device, profile) if self.reference_prefetch else nullcontext()
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION), prefetch_context as prefetch:
                 for block_idx, cpu_weights in enumerate(cpu_blocks):
                     block = residents.get(block_idx)
                     if block is None:
                         transferred += 1
                         if profile:
-                            torch.cuda.synchronize(hidden_states.device)
+                            if prefetch is None:
+                                torch.cuda.synchronize(hidden_states.device)
                             staged_bytes += sum(t.numel() * t.element_size() for t in cpu_weights.values())
                             start = perf_counter()
                         block = LingBotVideoBlockWeights(block_idx, self.config)
                         if profile:
                             bind_seconds += perf_counter() - start
                             start = perf_counter()
-                        device_weights = {name: tensor.to(hidden_states.device) for name, tensor in cpu_weights.items()}
+                        if prefetch is None:
+                            device_weights = {name: tensor.to(hidden_states.device) for name, tensor in cpu_weights.items()}
+                        else:
+                            device_weights = prefetch.take(block_idx)
                         if profile:
-                            torch.cuda.synchronize(hidden_states.device)
+                            if prefetch is None:
+                                torch.cuda.synchronize(hidden_states.device)
                             copy_seconds += perf_counter() - start
                             start = perf_counter()
                         block.load(device_weights)
                         del device_weights
                         if profile:
-                            torch.cuda.synchronize(hidden_states.device)
+                            if prefetch is None:
+                                torch.cuda.synchronize(hidden_states.device)
+                            else:
+                                prefetch.compute_stream.synchronize()
                             bind_seconds += perf_counter() - start
                         if block_idx in resident_indices:
                             residents[block_idx] = block
                     else:
                         resident_hits += 1
+                    if prefetch is not None:
+                        prefetch.queue_next()
                     if profile:
                         start = perf_counter()
                     hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
                     # Ensure no kernel still reads the ephemeral GPU weights.
-                    torch.cuda.synchronize(hidden_states.device)
+                    if prefetch is None:
+                        torch.cuda.synchronize(hidden_states.device)
+                    else:
+                        prefetch.compute_stream.synchronize()
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block

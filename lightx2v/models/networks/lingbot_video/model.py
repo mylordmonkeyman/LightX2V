@@ -87,7 +87,9 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
         self.pre_weight.load(non_block)
         self.post_weight.load(non_block)
         self.transformer_weights.cpu_reference_blocks = blocks
-        logger.info("LingBot reference: {} CPU-resident blocks, synchronous one-block staging", len(blocks))
+        logger.info(
+            "LingBot reference: {} CPU-resident blocks, {} staging", len(blocks), "async one-block lookahead" if self.config.get("lingbot_reference_async_prefetch", False) else "synchronous one-block"
+        )
         del self.original_weight_dict
 
     def _init_infer_class(self):
