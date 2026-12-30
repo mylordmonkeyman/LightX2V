@@ -246,3 +246,45 @@ VRAM and decoded-pixel differences, then visually review the videos; approximate
 attention cannot promise bitwise parity. Development checks: Python compilation,
 mock adapter shape/scale dispatch and invalid input/output rejection passed;
 real GPU integration not yet tested.
+
+## Phase 9 — three-way V100 full video result
+
+Archive `lingbot-performance-phase9-graphs.zip`, 200 W configured and
+persistence enabled for all runs, frozen 49-frame market settings, original
+cu126 inference environment, 12 residents and threaded prefetch. The external
+graph adapter was local, captures the single attention kernel and updates
+head-major inputs each call; graph preflight with changed inputs passed,
+192 full generation replays, not a full DiT graph.
+
+| Metric | Chunk4096 SDPA | 1CatRT eager | 1CatRT graph |
+| --- | ---: | ---: | ---: |
+| Load s | 19.994 | 17.652 | 20.644 |
+| Text encoder s | 10.587 | 11.084 | 10.408 |
+| DiT s | 49.528 | 38.076 | 38.052 |
+| Attention component s | 25.522 | 13.890 | 14.007 |
+| FFN component s | 10.557 | 10.666 | 10.575 |
+| VAE s | 19.582 | 19.615 | 19.470 |
+| Total s | 105.561 | 92.101 | 94.437 |
+| Peak allocated GiB | 23.149 | 23.149 | 23.468 |
+
+SDPA decoded YUV420P SHA256 matches the frozen original/phase6
+`e9c094a0c9a896ac4baeb4292313802437d91930ebd099f58134469259ab8fc3`.
+Both external videos decode identically to each other, YUV420P SHA256
+`aefb41e74b5461c70cf68a8519bc6694460f99000d1b3b57741eb570b9b2d046`.
+All 49 frames of both external variants confirmed equal in decoded RGB24.
+Against SDPA, 1CatRT RGB24 MAE 22.8507/255, RMS 34.5849/255, PSNR 17.353 dB,
+2.854% identical channel values. Mean absolute grayscale-proxy successive-frame
+difference 9.1847 SDPA vs 8.4364 external. Five sampled frames (0,12,24,36,48)
+show comparable foreground identity, market composition, lighting and
+motion progression, but altered hand positions, people and stall details.
+No prominent edge seam in sampled frames; this is not bit-exact or a general
+quality validation, and user visual acceptance remains outstanding.
+
+1CatRT eager reduces DiT time 23.1% and same-sweep total 12.75%; compared with
+original 207.673 s, total is 2.25x faster. Graph saves only 0.023 s DiT, uses
+0.319 GiB more peak allocated VRAM, and has 2.336 s higher total (startup
+variation), no measurable benefit in this single trial; prefer eager absent
+further evidence. Do not replace exact SDPA default, keep external adapter
+opt-in and license separate. Next performance candidate: profile and
+benchmark VAE decoder against identical final latents, preserve FP32
+reference, evaluate selective convolution precision separately before adopting.
