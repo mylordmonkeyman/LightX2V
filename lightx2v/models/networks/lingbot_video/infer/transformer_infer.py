@@ -1,4 +1,7 @@
 from contextlib import nullcontext
+from importlib import import_module
+from math import sqrt
+from os import environ
 from time import perf_counter
 
 import torch
@@ -46,12 +49,40 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_captured = False
         if self.probe_attention and self.attention_layout != "native":
             raise ValueError("LingBot attention probe requires the native reference layout")
-        if self.attention_layout not in {"native", "head_major", "chunk4096", "chunk8192"}:
+        if self.attention_layout not in {"native", "head_major", "chunk4096", "chunk8192", "external"}:
             raise ValueError("Unsupported LingBot attention layout")
         if (self.probe_attention or self.attention_capture_path or self.attention_layout != "native") and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot attention layout experiments require reference CPU offload")
         if self.profile_components and not config.get("lingbot_video_reference_offload", False):
             raise ValueError("LingBot component profiling requires reference offload")
+        self.external_attention = None
+        if self.attention_layout == "external":
+            if self.compute_dtype != torch.float16 or self.head_dim != 128:
+                raise ValueError("External LingBot attention requires FP16 and head dimension 128")
+            if config.get("attn_type", "torch_sdpa") != "torch_sdpa":
+                raise ValueError("External LingBot attention requires the torch_sdpa reference configuration")
+            # Only the server operator can enable local Python code via its
+            # process environment; a request/config cannot name a module.
+            spec = environ.get("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", "")
+            module, sep, name = spec.partition(":")
+            if not sep or not module or not name:
+                raise ValueError("Set LINGBOT_EXTERNAL_ATTENTION_ADAPTER=module:function for external attention")
+            self.external_attention = getattr(import_module(module), name)
+            if not callable(self.external_attention):
+                raise TypeError("External LingBot attention adapter must be callable")
+            logger.info("LingBot external dense attention adapter: {}", spec)
+
+    def _external_dense_attention(self, q, k, v):
+        if not q.is_cuda or torch.cuda.get_device_capability(q.device) != (7, 0):
+            raise ValueError("External LingBot attention requires a Volta SM70 CUDA device")
+        if q.ndim != 3 or q.shape[-1] != 128 or any(t.shape != q.shape or t.dtype != torch.float16 or t.device != q.device for t in (q, k, v)):
+            raise ValueError("External LingBot attention requires equal FP16 Q/K/V [S,H,128] on one device")
+        result = self.external_attention(
+            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False
+        )
+        if not isinstance(result, torch.Tensor) or result.shape != (1, *q.shape) or result.dtype != q.dtype or result.device != q.device:
+            raise ValueError("External LingBot attention returned an invalid BSHD tensor")
+        return result.reshape(q.shape[0], -1)
 
     def _attention(self, weights, hidden_states, rotary_emb):
         q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
@@ -75,6 +106,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 max_seqlen_q=seq_len,
                 max_seqlen_kv=seq_len,
             )
+        elif self.attention_layout == "external":
+            hidden_states = self._external_dense_attention(q, k, v)
         else:
             hidden_states = dense_attention(q, k, v, self.attention_layout)
         if self.probe_attention and not self.attention_probed:
