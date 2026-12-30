@@ -42,28 +42,32 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
         self.component_events = []
-        self.attention_layout = config.get("lingbot_attention_layout", "native")
+        self.attention_layout = config.get("lingbot_attention_layout", "auto")
         self.probe_attention = config.get("lingbot_probe_attention", False)
         self.attention_probed = False
         self.attention_capture_path = config.get("lingbot_attention_capture_path")
         self.attention_captured = False
+        self.external_attention = None
+        if self.attention_layout == "auto":
+            self._select_default_attention()
         if self.probe_attention and self.attention_layout != "native":
             raise ValueError("LingBot attention probe requires the native reference layout")
         if self.attention_layout not in {"native", "head_major", "chunk4096", "chunk8192", "external"}:
             raise ValueError("Unsupported LingBot attention layout")
-        if (self.probe_attention or self.attention_capture_path or self.attention_layout != "native") and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
+        if (self.probe_attention or self.attention_capture_path or self.attention_layout != "native") and not (
+            config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)
+        ):
             raise ValueError("LingBot attention layout experiments require reference CPU offload")
         if self.profile_components and not config.get("lingbot_video_reference_offload", False):
             raise ValueError("LingBot component profiling requires reference offload")
-        self.external_attention = None
-        if self.attention_layout == "external":
+        if self.attention_layout == "external" and self.external_attention is None:
             if self.compute_dtype != torch.float16 or self.head_dim != 128:
                 raise ValueError("External LingBot attention requires FP16 and head dimension 128")
             if config.get("attn_type", "torch_sdpa") != "torch_sdpa":
                 raise ValueError("External LingBot attention requires the torch_sdpa reference configuration")
             # Only the server operator can enable local Python code via its
             # process environment; a request/config cannot name a module.
-            spec = environ.get("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", "")
+            spec = environ.get("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", "onecat_adapter:attention")
             module, sep, name = spec.partition(":")
             if not sep or not module or not name:
                 raise ValueError("Set LINGBOT_EXTERNAL_ATTENTION_ADAPTER=module:function for external attention")
@@ -72,14 +76,41 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise TypeError("External LingBot attention adapter must be callable")
             logger.info("LingBot external dense attention adapter: {}", spec)
 
+    def _select_default_attention(self):
+        """Prefer the locally installed eager 1CatRT adapter on the tested V100 path."""
+        self.attention_layout = "native"
+        if (
+            self.probe_attention
+            or self.attention_capture_path
+            or not self.config.get("cpu_offload", False)
+            or not self.config.get("lingbot_video_reference_offload", False)
+            or self.config.get("attn_type", "torch_sdpa") != "torch_sdpa"
+            or self.compute_dtype != torch.float16
+            or self.head_dim != 128
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() != (7, 0)
+        ):
+            return
+
+        self.attention_layout = "chunk4096"
+        try:
+            adapter = getattr(import_module("onecat_adapter"), "attention")
+            if not callable(adapter):
+                raise TypeError("1CatRT attention adapter is not callable")
+        except (ImportError, OSError, AttributeError, TypeError) as exc:
+            logger.warning("LingBot eager 1CatRT unavailable; using chunk4096 SDPA: {}", exc)
+            return
+
+        self.external_attention = adapter
+        self.attention_layout = "external"
+        logger.info("LingBot default attention: eager 1CatRT (onecat_adapter:attention), CUDA Graph disabled")
+
     def _external_dense_attention(self, q, k, v):
         if not q.is_cuda or torch.cuda.get_device_capability(q.device) != (7, 0):
             raise ValueError("External LingBot attention requires a Volta SM70 CUDA device")
         if q.ndim != 3 or q.shape[-1] != 128 or any(t.shape != q.shape or t.dtype != torch.float16 or t.device != q.device for t in (q, k, v)):
             raise ValueError("External LingBot attention requires equal FP16 Q/K/V [S,H,128] on one device")
-        result = self.external_attention(
-            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False
-        )
+        result = self.external_attention(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False)
         if not isinstance(result, torch.Tensor) or result.shape != (1, *q.shape) or result.dtype != q.dtype or result.device != q.device:
             raise ValueError("External LingBot attention returned an invalid BSHD tensor")
         return result.reshape(q.shape[0], -1)
