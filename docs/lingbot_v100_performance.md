@@ -741,3 +741,51 @@ pilot should select a license-compatible true FP16 grouped path
 after reviewing occupancy and measured components. CUDA execution
 of capture/replay is pending; local checks cover Python compilation,
 benchmark harness CPU tests and lint.
+
+### Phase 15A result — capture/replay validated
+
+Archive `performance-phase15-r12-profile-20261230-220907.zip`,
+commit `c65f36a6b8e3d0d22c76bf7f77875c45064e4a33`. Decoded RGB24
+SHA256 equals Phase 12; both production and instrumented routed-only
+replays are exact. Of 167,168 routes (20,896 tokens, top-8), all 128
+experts are active; expert counts range 83–4344, median 1222.5. The
+unmodified replay median is 41.694 ms, peak allocated/reserved
+4923.896/5060 MiB. Diagnostic events: dispatch 2.039 ms, gate/up
+21.833 ms, activation 2.227 ms, down 10.427 ms, combine 8.113 ms.
+Event intervals from the instrumented call are not additive to the
+untouched median. No sparse-expert skipping opportunity on this call.
+
+### Phase 15B — cuBLAS variable-M grouped pilot (replay only)
+
+Probe the cuBLAS grouped FP16/FP32-accumulation API already loaded by
+the PyTorch process, which accepts variable matrix dimensions per
+group (CUDA 12.5+ API). Each nonempty expert is a group of one actual
+matrix product with its own route count; no padding or replicated
+weights. Three grouped calls replace 384 individual projection calls
+at the API level for this capture; the library may dispatch more
+than three GPU kernels. SM70 support/performance is unverified;
+record a failure if the symbol or operation is unavailable rather
+than silently substituting another implementation. This is a
+capability/performance pilot, not a production backend or a claim
+that cuBLAS implements a single persistent grouped kernel.
+
+Keep dispatch, split SwiGLU, FP32 routing reduction, FP16 output
+and exact capture unchanged. Include host pointer construction,
+route-count copy and all other work in median replay timing, and
+measure candidate/baseline allocated and reserved peaks separately.
+Record exact match, differing elements, max absolute error and RMSE.
+The all-routes projection intermediates may increase peak memory;
+do not run with 16 residents yet. A nonexact candidate requires
+additional validation, not automatic integration, even if faster.
+No new runtime VRAM margin or change to production defaults.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_grouped_moe.py \
+  reference-results/performance-phase15-r12-profile-20261230-220907-moe.pt \
+  --report reference-results/phase15b-grouped.json
+```
+
+Use a four-minute external timeout, idle GPU and the existing 200 W
+configuration. Replay only; no video or model load. GPU execution
+pending. Local lint, compilation and host pointer-layout checks do
+not establish CUDA correctness.
