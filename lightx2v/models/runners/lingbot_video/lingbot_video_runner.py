@@ -324,6 +324,10 @@ class LingBotVideoRunner(DefaultRunner):
 
     @ProfilingContext4DebugL1("Run VAE Decoder")
     def run_vae_decoder(self, latents):
+        capture_path = self.config.get("lingbot_vae_capture_path")
+        if capture_path and is_main_process():
+            torch.save(latents.detach().cpu().contiguous(), capture_path)
+            logger.info("LingBot final DiT latents saved: {}", capture_path)
         return self.vae.decode(latents, self.input_info)
 
     def _save_outputs(self, outputs, input_info):
