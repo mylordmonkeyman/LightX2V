@@ -406,7 +406,11 @@ do not attribute the Phase 11 timings above to Phase 12. The Phase 13
 launcher reads the original Phase 12 log directly on mdsserver and includes
 its stage timings in the next summary.
 
-## Phase 13 — measured residency comparison (pending V100 runs)
+## Phase 13 — measured residency comparison (pending completed V100 runs)
+
+**Historical initial monitor policy:** the runtime free-memory cutoff and its
+additional admission margin described below were removed after Phase 13A.
+See the current policy at the end of this section.
 
 The production resident selection, uniform placement, original 6 GiB
 workspace guard, attention, MoE, VAE, sampling and quality defaults are
@@ -503,3 +507,34 @@ is not a guarantee against OOM or hardware instability. The measured
 peak remains in the report and is used without discounting it when
 gating higher counts. No automated retry. Prefer the packed/reusable
 staging investigation over increasing residency if pressure persists.
+
+### Phase 13A follow-up — remove arbitrary free-VRAM cutoff
+
+The runtime 2 GiB cutoff and its subsequent 768 MiB control-only exception
+were removed at the user's request. No Phase 13 optimization establishes
+a need for a fixed amount of unused driver-reported VRAM during inference;
+the caching allocator can reserve memory for reuse. The launcher records
+the full telemetry trace and minimum observed driver free memory without
+aborting at a particular free-memory value. The original in-process
+6 GiB workspace preflight calculation is unchanged, as are the idle-GPU,
+200 W power cap, 85 C, competition, timeout, exit-status and parity checks.
+
+The additional arbitrary 2 GiB admission margin is removed as well.
+For a higher resident count, require the preceding accepted result and
+compare its measured driver/reserved peak plus the estimated incremental
+resident payload with physical capacity. This remains a conservative
+planning estimate, not a runtime free-memory cutoff or a guarantee that
+a candidate fits; the original production preflight still applies.
+A genuine CUDA OOM or failed inference ends the run and is not retried.
+
+Run the control with the normal invocation, without any override:
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 12
+```
+
+CPU-only regression coverage includes a supervised mock run reporting
+990 MiB, 68 MiB and zero MiB free, preserving all samples without a memory
+abort; the 85 C termination check still stops the owned process. The
+admission gate still rejects a projected capacity overrun, but no longer
+requires a fixed extra 2 GiB. Actual GPU validation remains pending.

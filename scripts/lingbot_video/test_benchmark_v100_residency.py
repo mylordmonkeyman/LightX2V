@@ -35,7 +35,8 @@ class ResidencyTests(unittest.TestCase):
         previous = dict(identity, accepted=True, resident_blocks=12, decoded_sha256=bench.ANCHOR, gpu_uuid="GPU-test", gpu_total_mib=32768, driver_peak_used_mib=25000, peak_reserved_mib=24500)
         bench.gate_candidate(12, None, identity, gpu)
         bench.gate_candidate(14, previous, identity, gpu)
-        for changed in ({"driver_peak_used_mib": 29000}, {"peak_reserved_mib": 29000}, {"accepted": False}, {"decoded_sha256": "bad"}, {"boot_id": "other"}, {"resident_blocks": 10}):
+        bench.gate_candidate(14, dict(previous, driver_peak_used_mib=29000), identity, gpu)
+        for changed in ({"driver_peak_used_mib": 31778}, {"peak_reserved_mib": 31000}, {"accepted": False}, {"decoded_sha256": "bad"}, {"boot_id": "other"}, {"resident_blocks": 10}):
             with self.assertRaises(RuntimeError):
                 bench.gate_candidate(14, dict(previous, **changed), identity, gpu)
         with self.assertRaises(RuntimeError):
@@ -52,19 +53,24 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.validate_log(bad, 14, False)
 
-    def test_control_transient_pressure(self):
-        low = {"total": 32768, "used": 31778}
-        recovered = {"total": 32768, "used": 29354}
-        severe = {"total": 32768, "used": 32001}
-        with self.assertRaisesRegex(RuntimeError, "less than 2 GiB"):
-            bench.check_free_memory(low, 0, False)
-        self.assertEqual(bench.check_free_memory(low, 0, True), 1)
-        self.assertEqual(bench.check_free_memory(low, 1, True), 2)
-        self.assertEqual(bench.check_free_memory(recovered, 2, True), 0)
-        with self.assertRaisesRegex(RuntimeError, "three consecutive"):
-            bench.check_free_memory(low, 2, True)
-        with self.assertRaisesRegex(RuntimeError, "less than 768 MiB"):
-            bench.check_free_memory(severe, 0, True)
+    def test_low_vram_is_telemetry_only(self):
+        gpu = dict(name="Tesla V100", uuid="GPU-test", total=32768, used=4, limit=200, persistence="Enabled", temp=40, power=30)
+        process = Mock(pid=123, returncode=0)
+        process.poll.side_effect = [None, None, None, 0]
+        high_samples = [dict(gpu, used=31778), dict(gpu, used=32700), dict(gpu, used=32768)]
+        with (
+            tempfile.TemporaryDirectory() as path,
+            patch.object(bench.subprocess, "Popen", return_value=process),
+            patch.object(bench, "gpu_sample", side_effect=high_samples + [gpu]),
+            patch.object(bench, "gpu_pids", return_value=set()),
+            patch.object(bench, "stop_process") as stop,
+            patch.object(bench.time, "sleep"),
+        ):
+            trace = Path(path) / "telemetry"
+            samples = bench.supervised_run(["mock"], Path(path) / "log", trace, gpu)
+            self.assertEqual(samples, [gpu] + high_samples + [gpu])
+            self.assertEqual(len(trace.read_text().splitlines()), 5)
+            stop.assert_called_once_with(process)
 
     def test_supervision_stops_own_process(self):
         gpu = dict(name="Tesla V100", uuid="GPU-test", total=32768, used=0, limit=200, persistence="Enabled", temp=40, power=30)
@@ -73,11 +79,11 @@ class ResidencyTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as path,
             patch.object(bench.subprocess, "Popen", return_value=process),
-            patch.object(bench, "gpu_sample", return_value=dict(gpu, used=32000)),
+            patch.object(bench, "gpu_sample", return_value=dict(gpu, temp=85)),
             patch.object(bench, "gpu_pids", return_value=set()),
             patch.object(bench, "stop_process") as stop,
         ):
-            with self.assertRaisesRegex(RuntimeError, "less than 2 GiB"):
+            with self.assertRaisesRegex(RuntimeError, "85 C"):
                 bench.supervised_run(["mock"], Path(path) / "log", Path(path) / "telemetry", gpu)
             stop.assert_called_once_with(process)
 

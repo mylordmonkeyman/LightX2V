@@ -17,9 +17,6 @@ ANCHOR = "1365e963baa532486b20acd6b3adabd1f8a6d45248f06c02f97472d46900221d"
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "/var/lib/llama/models/lingbot-video-moe-30b-a3b"
 COUNTS = (12, 14, 16, 18)
-MIN_FREE_MIB = 2048
-CONTROL_HARD_FREE_MIB = 768
-CONTROL_LOW_MEMORY_SAMPLES = 3
 # Round up the observed 1.166 GiB/block. This is a planning bound, not a guarantee.
 BLOCK_MIB = 1200
 GPU_FIELDS = "name,uuid,memory.total,memory.used,power.limit,persistence_mode,temperature.gpu,power.draw"
@@ -113,8 +110,8 @@ def gate_candidate(count, previous, identity, sample):
     # Account for driver-level peak and PyTorch allocator reservation; don't add
     # them (they overlap). Sampling cannot rule out a transient higher peak.
     prior_peak = max(previous["driver_peak_used_mib"], previous.get("peak_reserved_mib") or 0)
-    if prior_peak + 2 * BLOCK_MIB + MIN_FREE_MIB > sample["total"]:
-        raise RuntimeError(f"Insufficient measured memory margin to try {count} residents; stop the sweep")
+    if prior_peak + 2 * BLOCK_MIB > sample["total"]:
+        raise RuntimeError(f"Projected memory exceeds device capacity; cannot try {count} residents; stop the sweep")
 
 
 def inspect_video(path):
@@ -164,21 +161,7 @@ def stop_process(process):
         process.wait()
 
 
-def check_free_memory(sample, previous_low_samples, allow_control_transient_pressure):
-    free = sample["total"] - sample["used"]
-    if free >= MIN_FREE_MIB:
-        return 0
-    if not allow_control_transient_pressure:
-        raise RuntimeError("Driver reports less than 2 GiB free; stop the sweep")
-    if free < CONTROL_HARD_FREE_MIB:
-        raise RuntimeError("Control run has less than 768 MiB free; stop the sweep")
-    low_samples = previous_low_samples + 1
-    if low_samples >= CONTROL_LOW_MEMORY_SAMPLES:
-        raise RuntimeError("Control run has less than 2 GiB free for three consecutive samples; stop the sweep")
-    return low_samples
-
-
-def supervised_run(args, log_file, telemetry, initial, allow_control_transient_pressure=False):
+def supervised_run(args, log_file, telemetry, initial):
     samples = [initial]
     start = time.monotonic()
     with log_file.open("a") as log, telemetry.open("w") as trace:
@@ -189,7 +172,6 @@ def supervised_run(args, log_file, telemetry, initial, allow_control_transient_p
 
         record(initial)
         process = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        low_samples = 0
         try:
             while process.poll() is None:
                 if time.monotonic() - start > 480:
@@ -202,10 +184,6 @@ def supervised_run(args, log_file, telemetry, initial, allow_control_transient_p
                     raise RuntimeError("GPU identity changed")
                 if any(not in_group(pid, process.pid) for pid in gpu_pids()):
                     raise RuntimeError("Other GPU compute process detected; aborting only this benchmark")
-                low_samples = check_free_memory(sample, low_samples, allow_control_transient_pressure)
-                if low_samples:
-                    log.write(f"Phase 13 control memory warning: free_MiB={sample['total'] - sample['used']}, consecutive_samples={low_samples}\n")
-                    log.flush()
                 if sample["temp"] >= 85:
                     raise RuntimeError("GPU reached conservative 85 C stop threshold")
                 time.sleep(1)
@@ -233,12 +211,7 @@ def main():
     parser.add_argument("--previous", type=Path, help="Accepted summary.json from the preceding count")
     parser.add_argument("--phase12", type=Path, default=ROOT / "reference-results/performance-phase12")
     parser.add_argument("--timing-only", action="store_true", help="Disable both block/component profiles; use matched control")
-    parser.add_argument(
-        "--allow-control-transient-pressure", action="store_true", help="Explicit 12-resident-only diagnostic: tolerate at most two consecutive samples below 2 GiB, never below 768 MiB"
-    )
     args = parser.parse_args()
-    if args.allow_control_transient_pressure and args.resident != 12:
-        parser.error("--allow-control-transient-pressure is restricted to the 12-resident control")
     phase12 = args.phase12.resolve()
     original_log = (phase12 / "combined.log").read_text()
     request = phase12_request(original_log)
@@ -278,7 +251,6 @@ def main():
     out.mkdir(parents=True)
     log_file = out / "combined.log"
     summary = dict(identity, gpu_uuid=gpu["uuid"], gpu_total_mib=gpu["total"], resident_blocks=args.resident, accepted=False, phase12_timings_s=stage_times(original_log))
-    summary["allow_control_transient_pressure"] = args.allow_control_transient_pressure
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     (out / "request.json").write_text(json.dumps(request, indent=2) + "\n")
@@ -330,8 +302,8 @@ def main():
         assert_device(before_run)
         if before_run["uuid"] != gpu["uuid"] or gpu_pids() or before_run["used"] > 1024:
             raise RuntimeError("GPU identity or idle status changed before inference")
-        samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run, allow_control_transient_pressure=args.allow_control_transient_pressure)
-        summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), samples_below_2gib=sum(s["total"] - s["used"] < MIN_FREE_MIB for s in samples))
+        samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
+        summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only))
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video)], check=True, timeout=30)
         digest = inspect_video(video)
