@@ -121,3 +121,24 @@ The existing efficient SDPA implementation already uses full FP16 Q/K/V (FP32 se
 `lingbot_attention_layout` can explicitly select `head_major`, `chunk4096`, or `chunk8192` on a later full run after reviewing the probe; default `native` retains the original registered SDPA path. One-layer exactness does not establish video parity, and measurements without concurrent transfer do not guarantee full-pipeline improvements. Preserve the four-step quality reference and avoid selecting slower or nonidentical candidates automatically.
 
 Development checks: direct Ruff, Python syntax and diff checks passed. Array-backed mock execution of the layout helper verified complete output coverage including the final partial chunk (8201 queries, 71 keys), with maximum absolute difference 5.7e-8 versus unchunked simulated attention; no CUDA performance or numerical claim follows. Full pre-commit initialization again blocked by certificate verification.
+
+## Phase 5 — V100 result
+
+Archive `lingbot-performance-phase5.zip`, commit `9bd0653d19f9a07f9429084fa086a9eaac2087b8`. The returned original video matches all 58,705,920 RGB24 channel values of the quality reference. Real Q/K/V shape (20896,16,128), FP16, strides (2048,128,1). Isolated first-layer median of three timed repetitions after warmup:
+
+| Layout | Median ms | Speed relative to native | Exact against native |
+| --- | ---: | ---: | --- |
+| native | 124.589 | 1.000x | yes |
+| head_major | 125.195 | 0.995x | yes |
+| chunk4096 | 117.087 | 1.064x | yes |
+| chunk8192 | 121.750 | 1.023x | yes |
+
+All finite; mean and max absolute differences zero for all candidates. 4096-query chunks reduce the isolated attention time by 6.0%; projected saving if repeated at all 192 layer calls is 1.44 s, not a measured end-to-end improvement. Diagnostic DiT 54.330 s, total 109.240 s includes probe overhead; do not compare this directly to phase 4.
+
+## Phase 6 — threaded host packing and full chunk4096 test
+
+Keep phase-3 async staging and the original expert loop. The original async path overlaps H2D with compute but packs the pinned host buffer synchronously before launching the current block (phase 3: 11.420 s aggregate pack wall time). Opt-in `lingbot_reference_threaded_prefetch: true` requires existing async reference prefetch. Submit the next block's pack and DMA to a single worker thread, immediately run the current block, then wait for the worker future and ready event before binding the next block. Preserve the same one pinned host slot, one CUDA copy stream, one pending block, CPU master weights, resident count, and compute math. Worker explicitly sets CUDA device and inference/grad mode. On failure or exit, join/cancel the worker before synchronizing streams and releasing buffers. No whole-model pinned copy. The new `worker_wait_s` timing captures exposed wait for worker packing/enqueue; `ready_wait_s` still measures exposed DMA wait. CPU work and DMA may overlap compute, so component sums are not end-to-end timings.
+
+Compare two runs: chunk4096 with the original synchronous host packing, then chunk4096 with threaded packing; both 12 resident blocks, 200 W, no attention probe, same inputs and profile settings. Compare the first run against phase 4 expert-loop native layout and both against original quality video. The threaded variant may lose some performance to CPU/PCIe contention or scheduling and remains opt-in. No numerical or performance claim until physical V100 runs.
+
+Development checks: direct Ruff, syntax and whitespace passed. Mock stream/tensor tests verified 48/36/36/36 transfers with either mode, ordering, single-slot reuse, actual worker thread selection, worker exception propagation and cleanup on compute exceptions. Full pre-commit hook initialization again blocked by GitHub certificate verification. CUDA execution remains untested in this development workspace.

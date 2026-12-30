@@ -31,6 +31,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         count = config.get("lingbot_reference_resident_blocks", 0)
         self.reference_resident_indices = uniform_resident_indices(int(config["depth"]), count)
         self.reference_prefetch = config.get("lingbot_reference_async_prefetch", False)
+        self.reference_threaded_prefetch = config.get("lingbot_reference_threaded_prefetch", False)
+        if self.reference_threaded_prefetch and not self.reference_prefetch:
+            raise ValueError("Threaded prefetch requires async reference prefetch")
         if (count or self.reference_prefetch) and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot reference residency requires reference CPU block offload")
         self.reference_resident_blocks = {}
@@ -192,7 +195,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     free_bytes / 2**30,
                 )
 
-            prefetch_context = ReferenceBlockPrefetch(cpu_blocks, residents, hidden_states.device, profile) if self.reference_prefetch else nullcontext()
+            prefetch_context = ReferenceBlockPrefetch(cpu_blocks, residents, hidden_states.device, profile, threaded=self.reference_threaded_prefetch) if self.reference_prefetch else nullcontext()
             with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION), prefetch_context as prefetch:
                 for block_idx, cpu_weights in enumerate(cpu_blocks):
                     block = residents.get(block_idx)

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 import torch
@@ -7,21 +8,26 @@ from loguru import logger
 class ReferenceBlockPrefetch:
     """Bounded one-block lookahead for the raw CPU reference weight maps."""
 
-    def __init__(self, cpu_blocks, residents, device, profile):
+    def __init__(self, cpu_blocks, residents, device, profile, threaded=False):
         self.cpu_blocks = cpu_blocks
         self.indices = iter(i for i in range(len(cpu_blocks)) if i not in residents)
         self.device = device
         self.profile = profile
+        self.threaded = threaded
+        self.inference_mode = torch.is_inference_mode_enabled()
+        self.executor = None
         self.compute_stream = torch.cuda.current_stream(device)
         self.copy_stream = torch.cuda.Stream(device=device)
         self.host = {}
         self.pending = None
         self.last_ready = None
         self.timings = []
-        self.host_seconds = self.wait_seconds = 0.0
+        self.host_seconds = self.wait_seconds = self.worker_wait_seconds = 0.0
 
     def __enter__(self):
         # Queueing happens inside the context so exceptions also synchronize.
+        if self.threaded:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingbot-prefetch")
         return self
 
     def queue_next(self):
@@ -30,6 +36,17 @@ class ReferenceBlockPrefetch:
         index = next(self.indices, None)
         if index is None:
             return
+        if self.executor is None:
+            self.pending = self._pack_and_copy(index)
+        else:
+            self.pending = self.executor.submit(self._worker_copy, index)
+
+    def _worker_copy(self, index):
+        # Device selection and inference/grad modes are thread-local.
+        with torch.cuda.device(self.device), torch.inference_mode(self.inference_mode), torch.no_grad():
+            return self._pack_and_copy(index)
+
+    def _pack_and_copy(self, index):
         # A single pinned host slot can be overwritten only after its DMA.
         if self.last_ready is not None:
             self.last_ready.synchronize()
@@ -55,11 +72,16 @@ class ReferenceBlockPrefetch:
         if self.profile:
             self.timings.append((begin, ready))
         self.last_ready = ready
-        self.pending = (index, weights, ready)
+        return index, weights, ready
 
     def take(self, index):
         self.queue_next()
-        queued_index, weights, ready = self.pending
+        if self.executor is None:
+            queued_index, weights, ready = self.pending
+        else:
+            start = perf_counter()
+            queued_index, weights, ready = self.pending.result()
+            self.worker_wait_seconds += perf_counter() - start
         if queued_index != index:
             raise RuntimeError(f"LingBot prefetch order mismatch: expected {index}, queued {queued_index}")
         start = perf_counter()
@@ -73,6 +95,10 @@ class ReferenceBlockPrefetch:
         return weights
 
     def __exit__(self, exc_type, exc, traceback):
+        # Stop new CPU packs before synchronizing streams or releasing pinned
+        # buffers, including if a worker or the compute path failed.
+        if self.executor is not None:
+            self.executor.shutdown(wait=True, cancel_futures=True)
         # Also cover a partially enqueued copy or failed block evaluation.
         try:
             self.copy_stream.synchronize()
@@ -80,12 +106,14 @@ class ReferenceBlockPrefetch:
             self.compute_stream.synchronize()
         if self.profile and exc_type is None:
             logger.info(
-                "LingBot async profile: transfers={}, pinned_GiB={:.3f}, host_pack_s={:.3f}, DMA_s={:.3f}, ready_wait_s={:.3f}",
+                "LingBot async profile: transfers={}, pinned_GiB={:.3f}, host_pack_s={:.3f}, DMA_s={:.3f}, ready_wait_s={:.3f}, threaded={}, worker_wait_s={:.3f}",
                 len(self.timings),
                 sum(t.numel() * t.element_size() for t in self.host.values()) / 2**30,
                 self.host_seconds,
                 sum(begin.elapsed_time(end) for begin, end in self.timings) / 1000,
                 self.wait_seconds,
+                self.threaded,
+                self.worker_wait_seconds,
             )
         self.pending = None
         self.host.clear()
