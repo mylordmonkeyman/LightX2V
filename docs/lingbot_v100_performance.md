@@ -288,3 +288,19 @@ further evidence. Do not replace exact SDPA default, keep external adapter
 opt-in and license separate. Next performance candidate: profile and
 benchmark VAE decoder against identical final latents, preserve FP32
 reference, evaluate selective convolution precision separately before adopting.
+
+## Phase 10 — same-latent VAE decoder isolation
+
+Optional `lingbot_vae_capture_path` saves final DiT latent before the
+unchanged VAE decode, only on the main process. Standalone
+`scripts/lingbot_video/benchmark_v100_vae.py` loads that trusted tensor and
+compares (1) current FP32 channels-last-input VAE, (2) FP32 with Conv3d
+weights also channels-last, (3) same weight layout and decoder Conv3d
+weights/inputs/compute FP16 with FP32 output returned to the rest of the
+decoder. The latter is a diagnostic mixed-precision approximation, not an
+equivalence claim; post-quant convolution, normalization, residual arithmetic
+and all other modules remain FP32. One decode per variant, includes CPU
+offload and output assembly, excludes model construction and video encoding.
+Report raw frame tensor error against the FP32 reference and inspect video
+edges, motion and anatomy. No decoder production defaults changed.
+Python syntax verified; GPU execution not yet tested.
