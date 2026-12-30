@@ -477,3 +477,29 @@ verification in the development environment; only the relevant files
 were available via the GitHub connector, not a complete local checkout.
 No physical V100 available here. No Phase 13 speed or peak-memory result
 claimed yet.
+
+### Phase 13A — interrupted 12-resident control (2026-12-30)
+
+The supplied log shows three completed denoising passes; the supervisor
+interrupted the fourth while waiting for prefetch, before VAE decode.
+Process peak allocated through step 3 was 23.149 GiB, reserved peak
+28.236 GiB. The observed driver peak was 31,778/32,768 MiB (990 MiB free,
+53 C, 185.13 W). The preceding sample was 29,354 MiB used. This is a
+supervisor abort, not a reported CUDA OOM. Whether the high sample would
+have resolved naturally is unknown. The GPU was idle after cleanup.
+The partial DiT/total timing is not a completed-video benchmark.
+
+Even the step-3 reserved peak plus two 1200 MiB blocks and 2048 MiB
+margin exceeds the device capacity. Do not try 14 or higher with the
+present evidence. The existing production guard, candidate admission
+margin and immediate <2 GiB stop remain unchanged by default.
+
+For an explicitly requested supervised 12-resident diagnostic only,
+`--allow-control-transient-pressure` permits up to two consecutive samples
+below 2 GiB, aborts at the third or immediately below 768 MiB, and logs
+each allowed sample. This does not prove that a low sample was allocator
+cache rather than an actively needed allocation. The sampling threshold
+is not a guarantee against OOM or hardware instability. The measured
+peak remains in the report and is used without discounting it when
+gating higher counts. No automated retry. Prefer the packed/reusable
+staging investigation over increasing residency if pressure persists.

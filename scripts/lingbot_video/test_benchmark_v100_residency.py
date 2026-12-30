@@ -52,6 +52,20 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.validate_log(bad, 14, False)
 
+    def test_control_transient_pressure(self):
+        low = {"total": 32768, "used": 31778}
+        recovered = {"total": 32768, "used": 29354}
+        severe = {"total": 32768, "used": 32001}
+        with self.assertRaisesRegex(RuntimeError, "less than 2 GiB"):
+            bench.check_free_memory(low, 0, False)
+        self.assertEqual(bench.check_free_memory(low, 0, True), 1)
+        self.assertEqual(bench.check_free_memory(low, 1, True), 2)
+        self.assertEqual(bench.check_free_memory(recovered, 2, True), 0)
+        with self.assertRaisesRegex(RuntimeError, "three consecutive"):
+            bench.check_free_memory(low, 2, True)
+        with self.assertRaisesRegex(RuntimeError, "less than 768 MiB"):
+            bench.check_free_memory(severe, 0, True)
+
     def test_supervision_stops_own_process(self):
         gpu = dict(name="Tesla V100", uuid="GPU-test", total=32768, used=0, limit=200, persistence="Enabled", temp=40, power=30)
         process = Mock(pid=123)
