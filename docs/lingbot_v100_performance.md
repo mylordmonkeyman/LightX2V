@@ -177,3 +177,41 @@ Candidate sources:
 - https://github.com/AlexWortega/flash-attn-volta
 - https://github.com/1CatAI/1CatRT (SM70 noncausal vision attention is particularly relevant)
 - https://github.com/weicj/FlashQLA-SM70-SM75 is linear attention, not a dense replacement.
+
+## Phase 7 — synthetic SM70 replay results (2026-12-30)
+
+User-reported single V100 PCIe 32 GB, configured 200 W, FP16 BSHD shape
+(1,20896,16,128), noncausal full-length attention. CUDA 12.9/PyTorch
+2.10.0+cu129 in isolated environment unless indicated; no production
+attention backend changed.
+
+| Backend | Median ms | Relative RMS vs SDPA | Finite |
+| --- | ---: | ---: | --- |
+| Native SDPA (cu126) | 124.326 | 0 | yes |
+| Chunk4096 (cu126) | 117.857 | 0 | yes |
+| Chunk4096 graph (cu126) | 117.554 | 0 | yes |
+| Native SDPA (cu129) | 124.622 | 0 | yes |
+| Chunk4096 (cu129) | 117.984 | 0 | yes |
+| ai-bond | 122.275 | 0.00010199413 | yes |
+| ai-bond graph | 122.145 | 0.00010199413 | yes |
+| zhinianqin | 181.544 | 0.00038660175 | yes |
+| 1CatRT dense | 58.807 | 0.00044316158 | yes |
+| 1CatRT dense graph | 58.290 | 0.00044316158 | yes |
+
+ai-bond query chunking (1024–16384) was slower than the unchunked
+implementation. MMA_NATIVE returned NaN (308.993 ms); MMA_884 failed to
+compile with ambiguous WMMA names. The 1CatRT test used
+`csrc/sm70/kernels/vision/dense_flash_attn.cu` at
+`547dec64de6f73bc59f0636633664bb7e92a0b03`, isolated shared library with
+minimal host compatibility shim, BSHD-to-BHSD Q/K/V conversion included,
+no model or kernel code vendored. For S=257 (partial tile), median 0.156 ms,
+finite, relative RMS 0.00041432472, max abs 0.00024414062. At S=20896,
+max abs 0.000030517578, mean abs 0.0000031685349; non-graph peak allocated
+0.721 GiB vs SDPA chunk4096 0.496 GiB (benchmark accounting).
+1CatRT is 2.01x faster than cu129 chunk4096 on synthetic data.
+Projected raw attention saving across 192 calls is 11.36 s; actual pipeline
+speed and video quality remain unmeasured. CUDA graph gives little further
+benefit in this isolated benchmark. Next: replay actual post-RoPE activations,
+then test the frozen video with a separately selected optional backend if
+accuracy and licensing permit. The source bears LicenseRef-MITNC-1.0;
+review license before distribution or commercial use.
