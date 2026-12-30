@@ -96,3 +96,28 @@ Baseline remains phase 3. Opt-in `moe_backend: "torch_expert_bulk"` is restricte
 Optional `lingbot_profile_components: true` records CUDA events around the attention and FFN calls in each streamed block, aggregating per pass. Attention includes projections, normalization, RoPE, attention and output projection. FFN includes router, dispatch, expert compute, shared expert and combine. These are compute-stream elapsed intervals, including possible launch gaps, not exclusive kernel sums. Neither includes outer modulation/residuals or host packing. Compare the old and new backend with the same profile flags, reference inputs, 12 residents, async staging and 200 W cap; preserve the existing default and only accept the new backend after real-device parity/speed checks.
 
 Development checks: Python compilation and diff checks passed, direct Ruff has the same six preexisting findings in fused_moe.py and no findings in changed LingBot files. NumPy-backed execution of the two exact expert-loop bodies with mock FP16 GEMM and activation yielded identical arrays in three 128-expert cases, including empty routes. No real CUDA tests in workspace. Full pre-commit initialization remains blocked by certificate verification.
+
+## Phase 4 — V100 result
+
+Archive `lingbot-performance-phase4.zip`, commit `9e361642a2a136a8003d4af6bf8a4582bdc122f2`. Both videos match all 58,705,920 decoded RGB24 channel values of the frozen quality reference (same decoded SHA-256 as phase 3).
+
+| Metric | Expert loop | Bulk split SwiGLU |
+| --- | ---: | ---: |
+| End-to-end s | 107.813 | 106.403 |
+| Load models s | 19.618 | 17.207 |
+| Text encoder s | 10.599 | 11.076 |
+| DiT s | 52.420 | 52.497 |
+| Attention s | 26.464 | 26.574 |
+| FFN s | 9.898 | 9.900 |
+| VAE s | 19.537 | 19.714 |
+| Peak allocated GiB | 23.149 | 23.149 |
+
+20,896 tokens per layer. Both successful, 200 W configured. Bulk SwiGLU offers no measurable compute gain; retain expert loop for subsequent tests. Attention is 2.67x the FFN cost. Prioritize dense attention and VAE ahead of grouped MoE work.
+
+## Phase 5 — dense attention layout probe
+
+The existing efficient SDPA implementation already uses full FP16 Q/K/V (FP32 sensitive normalization and rotation); modern CUDA FlashAttention kernels are not assumed available on SM70. Rather than approximate attention or change kernel dependencies blindly, probe the actual post-RoPE Q/K/V on the first production layer only. The opt-in `lingbot_probe_attention: true` warms and measures three repetitions each of native layout, contiguous head-major layout, query chunks of 4096 and 8192 rows. All queries attend all keys; no masks, sparsity, altered scaling or reduced context. Timing includes layout conversions and chunk assembly on the compute stream, after synchronizing the device to avoid concurrent staging during the diagnostic. Report median/min/max, finite status and exact/mean/max differences against the production attention output. Return that original output, not a candidate. The enclosing diagnostic generation time includes the probe and is not a fair throughput comparison.
+
+`lingbot_attention_layout` can explicitly select `head_major`, `chunk4096`, or `chunk8192` on a later full run after reviewing the probe; default `native` retains the original registered SDPA path. One-layer exactness does not establish video parity, and measurements without concurrent transfer do not guarantee full-pipeline improvements. Preserve the four-step quality reference and avoid selecting slower or nonidentical candidates automatically.
+
+Development checks: direct Ruff, Python syntax and diff checks passed. Array-backed mock execution of the layout helper verified complete output coverage including the final partial chunk (8201 queries, 71 keys), with maximum absolute difference 5.7e-8 versus unchunked simulated attention; no CUDA performance or numerical claim follows. Full pre-commit initialization again blocked by certificate verification.

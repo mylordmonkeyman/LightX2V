@@ -7,6 +7,7 @@ from loguru import logger
 
 from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.lingbot_video.infer.attention_probe import dense_attention, probe_dense_attention
 from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
@@ -35,6 +36,15 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
         self.component_events = []
+        self.attention_layout = config.get("lingbot_attention_layout", "native")
+        self.probe_attention = config.get("lingbot_probe_attention", False)
+        self.attention_probed = False
+        if self.probe_attention and self.attention_layout != "native":
+            raise ValueError("LingBot attention probe requires the native reference layout")
+        if self.attention_layout not in {"native", "head_major", "chunk4096", "chunk8192"}:
+            raise ValueError("Unsupported LingBot attention layout")
+        if (self.probe_attention or self.attention_layout != "native") and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
+            raise ValueError("LingBot attention layout experiments require reference CPU offload")
         if self.profile_components and not config.get("lingbot_video_reference_offload", False):
             raise ValueError("LingBot component profiling requires reference offload")
 
@@ -50,15 +60,21 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         )
         seq_len = q.shape[0]
         cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=q.device)
-        hidden_states = weights.attn.calculate.apply(
-            q=q,
-            k=k,
-            v=v,
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_kv=cu_seqlens,
-            max_seqlen_q=seq_len,
-            max_seqlen_kv=seq_len,
-        )
+        if self.attention_layout == "native":
+            hidden_states = weights.attn.calculate.apply(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_kv=cu_seqlens,
+                max_seqlen_q=seq_len,
+                max_seqlen_kv=seq_len,
+            )
+        else:
+            hidden_states = dense_attention(q, k, v, self.attention_layout)
+        if self.probe_attention and not self.attention_probed:
+            self.attention_probed = True
+            probe_dense_attention(q, k, v, hidden_states)
         return weights.attn.to_out.apply(hidden_states.to(dtype=self.compute_dtype))
 
     def _dense_mlp(self, weights, hidden_states):
