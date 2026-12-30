@@ -15,6 +15,8 @@ from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import Refe
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
 
+ONECAT_ADAPTER_MODULE = "lightx2v.models.networks.lingbot_video.infer.onecat_adapter"
+
 
 class LingBotVideoTransformerInfer(BaseTransformerInfer):
     def __init__(self, config):
@@ -67,7 +69,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise ValueError("External LingBot attention requires the torch_sdpa reference configuration")
             # Only the server operator can enable local Python code via its
             # process environment; a request/config cannot name a module.
-            spec = environ.get("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", "onecat_adapter:attention")
+            spec = environ.get("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", f"{ONECAT_ADAPTER_MODULE}:attention")
             module, sep, name = spec.partition(":")
             if not sep or not module or not name:
                 raise ValueError("Set LINGBOT_EXTERNAL_ATTENTION_ADAPTER=module:function for external attention")
@@ -77,7 +79,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             logger.info("LingBot external dense attention adapter: {}", spec)
 
     def _select_default_attention(self):
-        """Prefer the locally installed eager 1CatRT adapter on the tested V100 path."""
+        """Prefer the vendored eager 1CatRT adapter on the tested V100 path."""
         self.attention_layout = "native"
         if (
             self.probe_attention
@@ -94,16 +96,16 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
         self.attention_layout = "chunk4096"
         try:
-            adapter = getattr(import_module("onecat_adapter"), "attention")
+            adapter = getattr(import_module(ONECAT_ADAPTER_MODULE), "attention")
             if not callable(adapter):
                 raise TypeError("1CatRT attention adapter is not callable")
         except (ImportError, OSError, AttributeError, TypeError) as exc:
-            logger.warning("LingBot eager 1CatRT unavailable; using chunk4096 SDPA: {}", exc)
+            logger.warning("LingBot vendored eager 1CatRT unavailable; using chunk4096 SDPA (build with scripts/lingbot_video/build_onecat_attention.sh): {}", exc)
             return
 
         self.external_attention = adapter
         self.attention_layout = "external"
-        logger.info("LingBot default attention: eager 1CatRT (onecat_adapter:attention), CUDA Graph disabled")
+        logger.info("LingBot default attention: eager 1CatRT (vendored kernel), CUDA Graph disabled")
 
     def _external_dense_attention(self, q, k, v):
         if not q.is_cuda or torch.cuda.get_device_capability(q.device) != (7, 0):
