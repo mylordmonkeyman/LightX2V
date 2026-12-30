@@ -4,11 +4,13 @@ from time import perf_counter
 import torch
 from loguru import logger
 
+from lightx2v.models.networks.lingbot_video.infer.reference_packed import allocate_bytes, packed_views
+
 
 class ReferenceBlockPrefetch:
     """Bounded one-block lookahead for the raw CPU reference weight maps."""
 
-    def __init__(self, cpu_blocks, residents, device, profile, threaded=False):
+    def __init__(self, cpu_blocks, residents, device, profile, threaded=False, packed=None):
         self.cpu_blocks = cpu_blocks
         self.indices = iter(i for i in range(len(cpu_blocks)) if i not in residents)
         self.device = device
@@ -19,6 +21,13 @@ class ReferenceBlockPrefetch:
         self.compute_stream = torch.cuda.current_stream(device)
         self.copy_stream = torch.cuda.Stream(device=device)
         self.host = {}
+        self.packed = packed
+        self.slot_cursor = 0
+        self.slot_users = {}
+        self.free_events = {}
+        self.packed_bytes = 0
+        if packed is not None:
+            self.copy_stream.wait_stream(self.compute_stream)
         self.pending = None
         self.last_ready = None
         self.timings = []
@@ -50,6 +59,8 @@ class ReferenceBlockPrefetch:
         # A single pinned host slot can be overwritten only after its DMA.
         if self.last_ready is not None:
             self.last_ready.synchronize()
+        if self.packed is not None:
+            return self._packed_copy(index)
         start = perf_counter()
         views = {}
         for name, source in self.cpu_blocks[index].items():
@@ -73,6 +84,48 @@ class ReferenceBlockPrefetch:
             self.timings.append((begin, ready))
         self.last_ready = ready
         return index, weights, ready
+
+    def _packed_copy(self, index):
+        source = self.cpu_blocks[index]
+        start = perf_counter()
+        host = self.packed.pack(index, source)
+        self.host_seconds += perf_counter() - start
+        layout = self.packed.layouts[index]
+        ready = torch.cuda.Event(enable_timing=self.profile)
+        with torch.cuda.stream(self.copy_stream):
+            if index in self.packed.resident_indices:
+                target = allocate_bytes(layout.nbytes, self.device)
+            else:
+                slot = self.slot_cursor % 2
+                self.slot_cursor += 1
+                if slot in self.slot_users:
+                    raise RuntimeError("Packed LingBot slot reused before compute finished")
+                if slot in self.free_events:
+                    self.copy_stream.wait_event(self.free_events[slot])
+                self.slot_users[slot] = index
+                target = self.packed.slots[slot]
+            if self.profile:
+                begin = torch.cuda.Event(enable_timing=True)
+                begin.record(self.copy_stream)
+            target.narrow(0, 0, layout.nbytes).copy_(host, non_blocking=True)
+            ready.record(self.copy_stream)
+        weights = packed_views(layout, target, source)
+        self.packed_bytes += layout.nbytes
+        if self.profile:
+            self.timings.append((begin, ready))
+        self.last_ready = ready
+        return index, weights, ready
+
+    def finish(self, index):
+        if self.packed is None or index in self.packed.resident_indices:
+            return
+        slot = next((slot for slot in range(2) if self.slot_users.get(slot) == index), None)
+        if slot is None:
+            raise RuntimeError(f"Packed LingBot block {index} has no active slot")
+        event = torch.cuda.Event()
+        event.record(self.compute_stream)
+        self.free_events[slot] = event
+        del self.slot_users[slot]
 
     def take(self, index):
         self.queue_next()
@@ -108,12 +161,14 @@ class ReferenceBlockPrefetch:
             logger.info(
                 "LingBot async profile: transfers={}, pinned_GiB={:.3f}, host_pack_s={:.3f}, DMA_s={:.3f}, ready_wait_s={:.3f}, threaded={}, worker_wait_s={:.3f}",
                 len(self.timings),
-                sum(t.numel() * t.element_size() for t in self.host.values()) / 2**30,
+                (self.packed.host.numel() if self.packed is not None else sum(t.numel() * t.element_size() for t in self.host.values())) / 2**30,
                 self.host_seconds,
                 sum(begin.elapsed_time(end) for begin, end in self.timings) / 1000,
                 self.wait_seconds,
                 self.threaded,
                 self.worker_wait_seconds,
             )
+        if self.packed is not None and self.profile and exc_type is None:
+            logger.info("LingBot packed staging profile: copied_GiB={:.3f}, reusable_slots_GiB={:.3f}", self.packed_bytes / 2**30, sum(t.numel() for t in self.packed.slots) / 2**30)
         self.pending = None
         self.host.clear()

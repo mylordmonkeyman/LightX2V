@@ -538,3 +538,79 @@ CPU-only regression coverage includes a supervised mock run reporting
 abort; the 85 C termination check still stops the owned process. The
 admission gate still rejects a projected capacity overrun, but no longer
 requires a fixed extra 2 GiB. Actual GPU validation remains pending.
+
+## Phase 13A — successful control (2026-12-30)
+
+Archive `performance-phase13-r12-profile-20261230-184934.zip`, commit
+`21f0806a3f410dc3b45e6e136423d8eb5702116f`. Configured 200 W, temperature
+maximum 57 C. Verified archived video independently: 832x480, 49 frames,
+24 fps, yuv420p, exact decoded RGB24 SHA-256
+`1365e963baa532486b20acd6b3adabd1f8a6d45248f06c02f97472d46900221d`.
+
+| Metric | Phase 12 (original log) | Phase 13A (12 resident) |
+| --- | ---: | ---: |
+| Load models s | 18.038 | 15.898 |
+| Encoder s | 10.096 | 10.527 |
+| DiT s | 37.919 | 37.627 |
+| VAE s | 7.205 | 7.127 |
+| Total s | 78.970 | 76.905 |
+
+Phase 13A passes 11.751 / 8.589 / 8.606 / 8.565 s. Transfer counts
+48/36/36/36; 181.910 GiB logical payload, 9.695 s host pack,
+18.047 s event DMA, 7.426 s ready wait and 8.562 s staging take wall
+time (overlapping metrics, not additive). Attention 13.793 s, FFN
+10.664 s. Single-run times, no measured material speedup from the
+monitor change. Live allocated at the end of each pass is 15.457 /
+15.467 / 15.472 / 15.472 GiB, process peak allocated 23.149 GiB.
+In contrast, allocator reservation rises 23.287 / 25.869 / 28.236 /
+30.604 GiB across the four passes. Driver sampled peak 31,784 MiB of
+32,768, minimum free 984 MiB. These samples do not prove the exact cause
+of allocator growth, but motivate reusable storage. The measured peak
+plus two additional resident blocks exceeds physical capacity, so defer
+14+ residency and retain 12 for the packed staging pilot.
+
+## Phase 14 — opt-in packed reference staging pilot
+
+This is a raw-dictionary pilot, not the common persistent pinned CPU
+checkpoint loader (which does not support this mixed-precision, merged
+LoRA reference path). Reuse common BlockLayout and BlockBuffer for
+aligned typed views; plan flat byte spans from the original checkpoint
+tensor metadata, restore original dense strides, reject non-dense or
+overlapping source tensors, keep all CPU masters unchanged. Allocate
+one pinned host block and two reusable CUDA byte slots across all DiT
+passes; each resident block receives a separate independent allocation.
+Pack host views using the existing worker, transfer one bulk byte range
+per block, fence host reuse on previous DMA, and gate slot overwrite by
+compute-finished events. Keep the existing block-level synchronization
+and binding/compute order for this first pilot. Release both allocations
+and resident blocks in the existing DiT cleanup, before VAE. The
+preflight uses actual packed layout sizes, including alignment padding,
+and retains the original 6 GiB workspace budget. No changes to
+sampling, mixed VAE, attention, MoE math, or default offload mode.
+No full-model pinned duplicate and no CUDA Graphs.
+
+On mdsserver, with the same environment and 200 W power cap, first run
+the small real SM70 test. It exercises mixed FP16/FP32 and dense transpose
+layouts, resident and streamed paths, four passes, values/strides,
+stable slot storage and exception cleanup:
+
+```bash
+cd /opt/ai/lightx2v-reference
+source /opt/ai/lightx2v-baseline/.venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$PWD"
+sudo nvidia-smi -i 0 -pm 1
+sudo nvidia-smi -i 0 -pl 200
+python scripts/lingbot_video/test_v100_packed_staging.py
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 12 --packed
+```
+
+Run sequentially, only if no other GPU workloads, and stop on failure.
+The benchmark asserts the actual packed backend and exact frozen decoded
+hash; compare its four pass reserved/allocated/driver peaks, host pack,
+DMA, H2D wall time and end-to-end timing against Phase 13A. Archive name
+`performance-phase14-r12-profile-*.zip`. The packed option is not default.
+No runtime free-VRAM cutoff reintroduced. Before adopting this backend,
+measure the real video and test further shapes and repeated requests.
+Development validation: Python syntax, Ruff and CPU-only benchmark
+harness tests; PyTorch/CUDA absent in the development workspace, so
+the new real-device storage test and inference are not yet run.

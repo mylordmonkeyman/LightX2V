@@ -60,7 +60,7 @@ def phase12_request(log):
     return request
 
 
-def candidate_config(source, count, timing_only):
+def candidate_config(source, count, timing_only, packed=False):
     required = {
         "infer_steps": 4,
         "fps": 24,
@@ -88,7 +88,10 @@ def candidate_config(source, count, timing_only):
         raise ValueError("Unexpected LoRA")
     if source.get("lingbot_shared_cfg_staging") or source.get("lingbot_probe_attention") or source.get("lingbot_vae_capture_path"):
         raise ValueError("Unexpected diagnostic or CFG staging flag")
-    return dict(source, lingbot_reference_resident_blocks=count, lingbot_profile_block_staging=not timing_only, lingbot_profile_components=not timing_only)
+    config = dict(source, lingbot_reference_resident_blocks=count, lingbot_profile_block_staging=not timing_only, lingbot_profile_components=not timing_only)
+    if packed:
+        config["lingbot_reference_packed_staging"] = True
+    return config
 
 
 def fingerprint(config, request):
@@ -134,11 +137,13 @@ def stage_times(log):
     return result
 
 
-def validate_log(log, count, timing_only):
+def validate_log(log, count, timing_only, packed=False):
     if "eager 1CatRT (vendored kernel)" not in log or "LingBot VAE mixed precision: FP16 decoder Conv3d" not in log:
         raise RuntimeError("Expected vendored attention and mixed VAE not confirmed")
     if f"LingBot reference residency: count={count}," not in log:
         raise RuntimeError("Requested residency not confirmed")
+    if packed and ("LingBot packed reference staging: one pinned block, two reusable device slots" not in log or (not timing_only and log.count("LingBot packed staging profile:") != 4)):
+        raise RuntimeError("Packed staging backend not confirmed")
     times = stage_times(log)
     if len(times.get("infer_main", [])) != 4 or any(len(times.get(key, [])) != 1 for key in ("Run DiT", "Run VAE Decoder", "Total Cost")):
         raise RuntimeError("Missing or unexpected stage timings")
@@ -211,11 +216,14 @@ def main():
     parser.add_argument("--previous", type=Path, help="Accepted summary.json from the preceding count")
     parser.add_argument("--phase12", type=Path, default=ROOT / "reference-results/performance-phase12")
     parser.add_argument("--timing-only", action="store_true", help="Disable both block/component profiles; use matched control")
+    parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging pilot, 12 residents only")
     args = parser.parse_args()
+    if args.packed and args.resident != 12:
+        parser.error("First packed staging pilot requires 12 residents")
     phase12 = args.phase12.resolve()
     original_log = (phase12 / "combined.log").read_text()
     request = phase12_request(original_log)
-    config = candidate_config(json.loads((phase12 / "config.json").read_text()), args.resident, args.timing_only)
+    config = candidate_config(json.loads((phase12 / "config.json").read_text()), args.resident, args.timing_only, args.packed)
 
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
     os.environ.pop("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", None)
@@ -247,7 +255,7 @@ def main():
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
     gate_candidate(args.resident, previous, identity, gpu)
 
-    out = ROOT / "reference-results" / f"performance-phase13-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+    out = ROOT / "reference-results" / f"performance-phase{14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
     log_file = out / "combined.log"
     summary = dict(identity, gpu_uuid=gpu["uuid"], gpu_total_mib=gpu["total"], resident_blocks=args.resident, accepted=False, phase12_timings_s=stage_times(original_log))
@@ -304,7 +312,7 @@ def main():
             raise RuntimeError("GPU identity or idle status changed before inference")
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
-        summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only))
+        summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only, args.packed))
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video)], check=True, timeout=30)
         digest = inspect_video(video)
         summary["decoded_sha256"] = digest

@@ -11,6 +11,7 @@ from loguru import logger
 from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.lingbot_video.infer.attention_probe import dense_attention, probe_dense_attention
+from lightx2v.models.networks.lingbot_video.infer.reference_packed import PackedReferenceStorage, packed_layout
 from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
@@ -41,6 +42,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             raise ValueError("Threaded prefetch requires async reference prefetch")
         if (count or self.reference_prefetch) and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot reference residency requires reference CPU block offload")
+        self.reference_packed = config.get("lingbot_reference_packed_staging", False)
+        if self.reference_packed and (not self.reference_prefetch or not count):
+            raise ValueError("Packed staging pilot requires async reference prefetch and positive static residency")
+        self.reference_packed_storage = None
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
         self.component_events = []
@@ -238,11 +243,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         return hidden_states
 
     def release_reference_residents(self):
-        if self.reference_resident_blocks:
+        if self.reference_resident_blocks or self.reference_packed_storage is not None:
             try:
                 torch.cuda.synchronize()
             finally:
                 self.reference_resident_blocks.clear()
+                self.reference_packed_storage = None
             logger.info("LingBot reference resident blocks released")
 
     def infer(self, block_weights, pre_infer_out):
@@ -258,9 +264,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             residents = self.reference_resident_blocks
             resident_indices = self.reference_resident_indices
             cpu_blocks = block_weights.cpu_reference_blocks
+            layouts = None
+            if self.reference_packed and self.reference_packed_storage is None:
+                layouts = tuple(packed_layout(weights) for weights in cpu_blocks)
             if (resident_indices or self.reference_prefetch) and not residents:
                 # In particular, the text encoder has already been offloaded.
-                sizes = [sum(t.numel() * t.element_size() for t in weights.values()) for weights in cpu_blocks]
+                sizes = [layout.nbytes for layout in layouts] if layouts is not None else [sum(t.numel() * t.element_size() for t in weights.values()) for weights in cpu_blocks]
                 resident_bytes = sum(sizes[i] for i in resident_indices)
                 torch.cuda.empty_cache()
                 free_bytes, _ = torch.cuda.mem_get_info(hidden_states.device)
@@ -278,7 +287,14 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     free_bytes / 2**30,
                 )
 
-            prefetch_context = ReferenceBlockPrefetch(cpu_blocks, residents, hidden_states.device, profile, threaded=self.reference_threaded_prefetch) if self.reference_prefetch else nullcontext()
+            if self.reference_packed and self.reference_packed_storage is None:
+                self.reference_packed_storage = PackedReferenceStorage(layouts, resident_indices, hidden_states.device)
+                logger.info("LingBot packed reference staging: one pinned block, two reusable device slots")
+            prefetch_context = (
+                ReferenceBlockPrefetch(cpu_blocks, residents, hidden_states.device, profile, threaded=self.reference_threaded_prefetch, packed=self.reference_packed_storage)
+                if self.reference_prefetch
+                else nullcontext()
+            )
             with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION), prefetch_context as prefetch:
                 for block_idx, cpu_weights in enumerate(cpu_blocks):
                     block = residents.get(block_idx)
@@ -324,6 +340,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                         torch.cuda.synchronize(hidden_states.device)
                     else:
                         prefetch.compute_stream.synchronize()
+                    if prefetch is not None and self.reference_packed:
+                        prefetch.finish(block_idx)
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block

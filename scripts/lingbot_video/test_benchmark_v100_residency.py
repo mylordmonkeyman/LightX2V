@@ -17,6 +17,9 @@ class ResidencyTests(unittest.TestCase):
         candidate = bench.candidate_config(config, 14, False)
         self.assertEqual({key for key in control if candidate[key] != control[key]}, {"lingbot_reference_resident_blocks"})
         self.assertEqual(bench.fingerprint(control, {}), bench.fingerprint(candidate, {}))
+        packed = bench.candidate_config(config, 12, False, packed=True)
+        self.assertEqual(packed.pop("lingbot_reference_packed_staging"), True)
+        self.assertEqual(packed, control)
         self.assertNotEqual(bench.fingerprint(control, {}), bench.fingerprint(bench.candidate_config(config, 14, True), {}))
         config["infer_steps"] = 3
         with self.assertRaises(ValueError):
@@ -49,6 +52,10 @@ class ResidencyTests(unittest.TestCase):
         for count in (48, 34, 34, 34):
             log += f"infer_main cost 1.2 seconds\nLingBot staging profile: blocks=48, transferred={count}, process_peak_GiB=23.2, process_peak_reserved_GiB=25.5\n"
         self.assertEqual(bench.validate_log(log, 14, False)["peak_reserved_mib"], 25.5 * 1024)
+        with self.assertRaisesRegex(RuntimeError, "Packed staging backend"):
+            bench.validate_log(log, 14, False, packed=True)
+        packed_log = log + "LingBot packed reference staging: one pinned block, two reusable device slots\n" + "LingBot packed staging profile:\n" * 4
+        self.assertEqual(bench.validate_log(packed_log, 14, False, packed=True)["peak_reserved_mib"], 25.5 * 1024)
         for bad in (log.replace("transferred=34", "transferred=36"), log.replace("vendored kernel", "fallback"), log.replace("process_peak_reserved_GiB", "missing")):
             with self.assertRaises(RuntimeError):
                 bench.validate_log(bad, 14, False)
