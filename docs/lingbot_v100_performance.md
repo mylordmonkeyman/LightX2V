@@ -673,3 +673,71 @@ Expected H2D block transfers 48/34/34/34 (150 total), saving about
 1200 MiB blocks is 27,622 MiB, before actual allocator dynamics.
 Measure real peak and latency; nothing guarantees that higher residency
 will improve throughput when overlapping DMA with current compute.
+
+### Phase 14B–D — packed residency sweep completed
+
+Fixed packet-staging implementation and request; archives:
+`performance-phase14-r14-profile-20261230-214637.zip`,
+`performance-phase14-r16-profile-20261230-215414.zip`,
+`performance-phase14-r18-profile-20261230-220102.zip`, commit
+`a266550ba97271fed7109a94832254e00632b118`. All accepted and decoded
+RGB24 hash identical to Phase 12. Configs differ only in resident
+count, requests identical.
+
+| Residents | DiT s | Total s | H2D GiB | Take wall s | Driver peak MiB | Reserved GiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | 38.071 | 79.177 | 181.910 | 7.462 | 25222 | 24.014 |
+| 14 | 36.873 | 76.536 | 174.914 | 6.466 | 27602 | 26.338 |
+| 16 | 35.892 | 77.237 | 167.918 | 5.557 | 30002 | 28.682 |
+| 18 | 35.404 | 77.135 | 160.922 | 5.136 | 32382 | 31.006 |
+
+18 gives fastest measured DiT but only 386 MiB observed free at
+driver peak, and saves 0.488 s DiT over 16. Peak allocated 30.145 GiB,
+temperature 58 C at 200 W configured. Recommend 16 for future kernel
+experiments on this shape; 18 remains an optional validated workload
+setting. No default change yet. Wall-clock variation includes loading
+and text encoder, not statistically established. Do not increase
+residency further before reducing weight/workspace footprint.
+
+## Phase 15A — real routed expert capture and isolated replay
+
+Before choosing a grouped SM70 kernel, capture the first routed
+expert call: exact FP16 input, top-k IDs, routing scales, routed-only
+output before shared-expert addition, and three actual expert weight
+arrays. Save separately on the host, approximately 1.3 GiB, not in
+the results ZIP; no GPU-wide stacking or extra checkpoint. Requires
+2 GiB free disk. Capture is opt-in, happens exactly once during the
+frozen video, and does not replace any operator. The capture run's
+end-to-end timings are diagnostic, not comparable to normal inference.
+Use 12 packed residents for this one capture; later kernels should
+also be tested on the 16-resident performance target.
+
+`benchmark_v100_moe.py` loads the trusted local capture using
+weights-only CPU deserialization, then moves operands to SM70.
+Measure five untouched production expert-loop calls after two
+warmups, verify exact routed output, inspect all 128 per-expert route
+counts, and replay the same reference math with CUDA events around
+permutation/gather, gate/up projections, activation, down projection,
+and combine. The separate count-copy host measurement starts after
+dispatch synchronization, so it does not include the natural
+preceding GPU wait. Event sums and instrumented timings are
+diagnostics, not exclusive kernel timing nor end-to-end results.
+Require exact equality of the instrumented output with capture too.
+No grouped kernel/default change in this phase.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 12 --packed --capture-moe
+OUT=$(ls -td reference-results/performance-phase15-r12-profile-*/ | head -1)
+OUT=${OUT%/}
+export CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$PWD"
+timeout --signal=INT --kill-after=30s 4m python scripts/lingbot_video/benchmark_v100_moe.py \
+  "$OUT-moe.pt" --report "$OUT/moe-replay.json" 2>&1 | tee "$OUT/moe-replay.log"
+(cd reference-results; zip -u "$(basename "$OUT").zip" "$(basename "$OUT")/moe-replay.json" "$(basename "$OUT")/moe-replay.log")
+```
+
+Keep the .pt file on mdsserver for later actual-kernel replay. Upload
+only the small ZIP containing the video, logs and report. The next
+pilot should select a license-compatible true FP16 grouped path
+after reviewing occupancy and measured components. CUDA execution
+of capture/replay is pending; local checks cover Python compilation,
+benchmark harness CPU tests and lint.

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -125,7 +126,7 @@ def same_inference_revision(previous, current):
 def gate_candidate(count, previous, identity, sample):
     if count == 12:
         return
-    if not previous or not previous.get("accepted") or previous.get("decoded_sha256") != ANCHOR or previous.get("resident_blocks") != count - 2:
+    if not previous or previous.get("diagnostic_timing_not_comparable") or not previous.get("accepted") or previous.get("decoded_sha256") != ANCHOR or previous.get("resident_blocks") != count - 2:
         raise RuntimeError("Provide the accepted immediately preceding count's summary.json")
     for key, value in identity.items():
         if key == "commit":
@@ -242,7 +243,10 @@ def main():
     parser.add_argument("--phase12", type=Path, default=ROOT / "reference-results/performance-phase12")
     parser.add_argument("--timing-only", action="store_true", help="Disable both block/component profiles; use matched control")
     parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging; higher counts require an accepted previous run")
+    parser.add_argument("--capture-moe", action="store_true", help="Phase 15 one-block real routed expert capture, separate local PT file")
     args = parser.parse_args()
+    if args.capture_moe and (not args.packed or args.resident != 12 or args.timing_only):
+        parser.error("MoE capture uses the packed 12-resident diagnostic workload")
     phase12 = args.phase12.resolve()
     original_log = (phase12 / "combined.log").read_text()
     request = phase12_request(original_log)
@@ -278,10 +282,22 @@ def main():
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
     gate_candidate(args.resident, previous, identity, gpu)
 
-    out = ROOT / "reference-results" / f"performance-phase{14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+    out = (
+        ROOT
+        / "reference-results"
+        / f"performance-phase{15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+    )
     out.mkdir(parents=True)
+    capture_path = out.with_name(out.name + "-moe.pt") if args.capture_moe else None
+    if capture_path is not None:
+        if shutil.disk_usage(out.parent).free < 2 * 2**30:
+            raise RuntimeError("Need 2 GiB of free disk space for a single local MoE block capture")
+        config["lingbot_moe_capture_path"] = str(capture_path)
     log_file = out / "combined.log"
     summary = dict(identity, gpu_uuid=gpu["uuid"], gpu_total_mib=gpu["total"], resident_blocks=args.resident, accepted=False, phase12_timings_s=stage_times(original_log))
+    if capture_path is not None:
+        summary["moe_capture_path"] = str(capture_path)
+        summary["diagnostic_timing_not_comparable"] = True
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     (out / "request.json").write_text(json.dumps(request, indent=2) + "\n")
@@ -336,6 +352,10 @@ def main():
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only, args.packed))
+        if capture_path is not None:
+            if not capture_path.is_file() or "LingBot MoE operands saved:" not in log_file.read_text():
+                raise RuntimeError("Expected one real MoE capture")
+            summary["moe_capture_bytes"] = capture_path.stat().st_size
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video)], check=True, timeout=30)
         digest = inspect_video(video)
         summary["decoded_sha256"] = digest

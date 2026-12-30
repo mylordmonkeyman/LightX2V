@@ -39,7 +39,15 @@ class ResidencyTests(unittest.TestCase):
         bench.gate_candidate(12, None, identity, gpu)
         bench.gate_candidate(14, previous, identity, gpu)
         bench.gate_candidate(14, dict(previous, driver_peak_used_mib=29000), identity, gpu)
-        for changed in ({"driver_peak_used_mib": 31778}, {"peak_reserved_mib": 31000}, {"accepted": False}, {"decoded_sha256": "bad"}, {"boot_id": "other"}, {"resident_blocks": 10}):
+        for changed in (
+            {"driver_peak_used_mib": 31778},
+            {"peak_reserved_mib": 31000},
+            {"accepted": False},
+            {"diagnostic_timing_not_comparable": True},
+            {"decoded_sha256": "bad"},
+            {"boot_id": "other"},
+            {"resident_blocks": 10},
+        ):
             with self.assertRaises(RuntimeError):
                 bench.gate_candidate(14, dict(previous, **changed), identity, gpu)
         with self.assertRaises(RuntimeError):

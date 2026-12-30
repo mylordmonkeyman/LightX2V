@@ -11,6 +11,7 @@ from loguru import logger
 from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.lingbot_video.infer.attention_probe import dense_attention, probe_dense_attention
+from lightx2v.models.networks.lingbot_video.infer.moe_capture import capture_routed_moe
 from lightx2v.models.networks.lingbot_video.infer.reference_packed import PackedReferenceStorage, packed_layout
 from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
@@ -54,6 +55,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_probed = False
         self.attention_capture_path = config.get("lingbot_attention_capture_path")
         self.attention_captured = False
+        self.moe_capture_path = config.get("lingbot_moe_capture_path")
+        self.moe_captured = False
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
@@ -205,6 +208,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
     def _moe(self, weights, hidden_states):
         top_indices, top_scores = self._route(weights, hidden_states)
         output = weights.fused_moe.apply(hidden_states, top_indices, top_scores)
+        if self.moe_capture_path and not self.moe_captured:
+            capture_routed_moe(self.moe_capture_path, weights.fused_moe, hidden_states, top_indices, top_scores, output)
+            self.moe_captured = True
         if getattr(weights, "shared_experts", None) is not None:
             output = output + self._dense_mlp(weights.shared_experts, hidden_states)
         return output
