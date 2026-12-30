@@ -304,3 +304,59 @@ offload and output assembly, excludes model construction and video encoding.
 Report raw frame tensor error against the FP32 reference and inspect video
 edges, motion and anatomy. No decoder production defaults changed.
 Python syntax verified; GPU execution not yet tested.
+
+## Phase 10 — V100 same-latent VAE results
+
+Archive `lingbot-performance-phase10.zip`. One eager 1CatRT full generation
+at the frozen settings completed in 93.314 s. The captured latent was decoded
+in isolation with the same FP32 VAE reference and two candidates.
+
+| Variant | Decode s | Peak allocated GiB | Raw frame MAE (0–1) | Raw max abs | Raw RMS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 reference | 19.123 | 7.943 | 0 | 0 | 0 |
+| FP32 channels-last weights | 19.526 | 9.119 | 5.347e-8 | 5.305e-6 | 7.509e-8 |
+| FP16 decoder Conv3d, FP32 output | 6.618 | 8.093 | 6.963e-5 | 0.005188 | 9.201e-5 |
+
+All variants finite and all four MP4 files 832x480, 49 frames at 24 fps.
+The isolated FP32 reference is decoded-RGB24-identical to the original
+generation. After H.264 encoding, FP32 channels-last weight and FP16 Conv3d
+videos have RGB24 MAE 1.840 and 2.547 (/255), PSNR 38.56 and 37.01 dB
+respectively versus FP32 reference; these encoded differences include codec
+variation (the raw FP32 layout difference is tiny). Five sampled frames
+(0,12,24,36,48) show essentially unchanged composition and no obvious new
+edge corruption in the FP16 variant. Single real latent, not general quality
+validation. Mixed Conv3d is 2.89x faster for the isolated decode, saves 12.505 s;
+projected end-to-end about 80 s, not yet measured in production.
+
+## Phase 11 — default eager attention and optional mixed VAE
+
+User approved eager 1CatRT as the default. Absent an explicit layout,
+`lingbot_attention_layout: "auto"` selects the fixed local
+`onecat_adapter:attention` for FP16 D128 torch_sdpa SM70 reference block
+offload, without graphs. Install the previously built adapter on the
+inference environment's Python import path (e.g. its site-packages .pth
+entry pointing at the existing trusted build directory); no kernel is
+bundled or downloaded. If the import is unavailable, select chunk4096 SDPA
+with a warning. Other devices and configurations, or default diagnostics,
+retain native attention. An explicit native/chunk4096/external choice wins;
+only explicit external mode reads the operator's adapter environment
+variable, defaulting to eager if unset. No runtime fallback masks a kernel
+execution failure. The frozen quality baseline now explicitly selects native
+SDPA to preserve its meaning.
+
+`configs/lingbot_video/lingbot_video_v100_performance.json` is the frozen
+quality settings plus auto attention, twelve resident blocks and threaded
+prefetch; VAE remains FP32 by default. Optional
+`lingbot_vae_fp16_conv3d: true` shares the tested diagnostic conversion,
+requires FP32 channels-last SM70 VAE, converts Conv3d weights to channels-last
+and only decoder Conv3d weights/inputs to FP16, returning FP32 for subsequent
+operations. Post-quant convolution and other VAE layers stay FP32. Compare a
+full generation against Phase 9 eager baseline before adopting this option
+as default. No change to LoRA, sampling, prompt, or other model settings.
+
+Development checks: changed Python syntax, direct Ruff check/format, JSON
+parsing, whitespace and mock dispatch (default eager, explicit graph,
+unavailable module fallback, other hardware/dtypes and explicit SDPA) plus
+mixed-Conv3d input/output dtype tests passed. Full pre-commit could not
+initialize because GitHub hook repository TLS certificate verification failed.
+Physical V100 default selection and full mixed VAE integration remain to be tested.
