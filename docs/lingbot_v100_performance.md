@@ -904,3 +904,40 @@ both Phase 15D 16 and Phase 14 18. Next, separately test explicit
 cache release between DiT resident cleanup and VAE decode, with
 phase-level driver and PyTorch memory logging. Do not conflate
 a cache release with increasing static residency.
+
+### Phase 15E result — accepted 18-resident native combine
+
+Archive `performance-phase15e-r18-profile-20261230-225034.zip`,
+commit `fc8055a3d8b9e3f1d3b9cdf0dec6b56fd434cf37`. Pixel-identical
+to Phase 12 and 192 native calls confirmed. DiT 34.761 s vs
+35.234 s at 16 residents; total 75.678 vs 77.408 s (loading time
+also varied). Driver peak 32162 MiB, 606 MiB observed free.
+DiT allocator peak allocated/reserved 28807/29370 MiB.
+No increase beyond 18 residents recommended yet.
+
+### Phase 15F — trim idle allocator cache before VAE
+
+A same-count A/B on the accepted Phase 15E 18-resident run.
+The reference runner already synchronizes and releases its
+DiT resident blocks and staging slots before VAE decoding, but
+does not explicitly trim the CUDA caching allocator at that
+boundary. Opt-in `lingbot_trim_cache_before_vae` synchronizes,
+logs driver and allocator memory, calls `torch.cuda.empty_cache()`
+once, records its wall time, resets allocator peak counters
+for VAE-only measurement, and logs memory after trim and after
+decode. The prior DiT peak remains in its existing profile;
+whole-run driver telemetry is unchanged. No live tensors are
+deleted and no residency, VAE arithmetic or other flags change.
+This may reduce cached VRAM carried into decode, but can add
+allocator overhead; neither performance nor peak improvement
+is assumed. Do not call empty_cache inside the denoising loop.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache \
+ --previous reference-results/performance-phase15e-r18-profile-20261230-225034/summary.json
+```
+
+Compare against Phase 15E with the same CUDA binary, GPU, boot,
+affinity, workload and 200 W cap. Validate exact decoded hash
+and collect boundary logs plus decoder peak stats. No new
+free-memory cutoff or default behavior change.

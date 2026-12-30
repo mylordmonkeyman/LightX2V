@@ -89,6 +89,36 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.gate_candidate(18, dict(previous, **changed), identity, gpu)
 
+    def test_vae_cache_same_count_gate(self):
+        identity = dict(workload="native", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="binary")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            accepted=True,
+            decoded_sha256=bench.ANCHOR,
+            resident_blocks=18,
+            commit="fc8055a3d8b9e3f1d3b9cdf0dec6b56fd434cf37",
+            gpu_uuid="GPU-test",
+            gpu_total_mib=32768,
+        )
+        bench.gate_vae_cache_trim(previous, identity, gpu)
+        for changed in ({"resident_blocks": 16}, {"native_combine_library_sha256": "other"}, {"workload": "other"}, {"accepted": False}, {"commit": "other"}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_vae_cache_trim(dict(previous, **changed), identity, gpu)
+
+    def test_vae_boundary_parser(self):
+        def line(stage, used, allocated, reserved):
+            return f"LingBot VAE cache boundary: stage={stage}, driver_used_mib={used}, allocated_mib={allocated}, reserved_mib={reserved}, peak_allocated_mib=29000, peak_reserved_mib=29500\n"
+
+        log = line("before_trim", 30000, 1000, 29500) + "LingBot pre-VAE cache trim: seconds=0.125000\n"
+        log += line("after_trim", 1800, 1000, 1200) + line("after_decode", 12000, 2000, 11000)
+        result = bench.parse_vae_cache_boundary(log)
+        self.assertEqual(result["cache_trim_s"], 0.125)
+        self.assertEqual(result["vae_boundary_memory"]["after_trim"]["driver_used_mib"], 1800)
+        self.assertEqual(result["vae_boundary_memory"]["after_decode"]["peak_reserved_mib"], 29500)
+        with self.assertRaises(RuntimeError):
+            bench.parse_vae_cache_boundary(log.replace("after_decode", "after_trim"))
+
     def test_launcher_only_revision(self):
         old, new = "a" * 40, "b" * 40
         with patch.object(bench, "command", side_effect=[old, "scripts/lingbot_video/benchmark_v100_residency.py\ndocs/lingbot_v100_performance.md"]):

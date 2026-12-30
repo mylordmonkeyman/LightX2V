@@ -161,6 +161,36 @@ def gate_native_combine(previous, control_identity, sample):
         raise RuntimeError("Control run used another GPU")
 
 
+def gate_vae_cache_trim(previous, control_identity, sample):
+    if (
+        not previous
+        or not previous.get("accepted")
+        or previous.get("diagnostic_timing_not_comparable")
+        or previous.get("decoded_sha256") != ANCHOR
+        or previous.get("resident_blocks") != 18
+        or previous.get("commit") != "fc8055a3d8b9e3f1d3b9cdf0dec6b56fd434cf37"
+    ):
+        raise RuntimeError("Provide the accepted Phase 15E packed 18-resident native-combine control")
+    for key in ("workload", "timing_only", "cpu_affinity", "boot_id", "native_combine_library_sha256"):
+        if previous.get(key) != control_identity[key]:
+            raise RuntimeError(f"Control run mismatch: {key}")
+    if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
+        raise RuntimeError("Control run used another GPU")
+
+
+def parse_vae_cache_boundary(log):
+    fields = ("driver_used_mib", "allocated_mib", "reserved_mib", "peak_allocated_mib", "peak_reserved_mib")
+    pattern = r"LingBot VAE cache boundary: stage=(\w+)" + "".join(rf", {field}=(\d+)" for field in fields)
+    samples = re.findall(pattern, log)
+    elapsed = re.findall(r"LingBot pre-VAE cache trim: seconds=([0-9.]+)", log)
+    if [sample[0] for sample in samples] != ["before_trim", "after_trim", "after_decode"] or len(elapsed) != 1:
+        raise RuntimeError("Missing or unexpected pre-VAE cache trim measurements")
+    return dict(
+        cache_trim_s=float(elapsed[0]),
+        vae_boundary_memory={stage: dict(zip(fields, map(int, values))) for stage, *values in samples},
+    )
+
+
 def inspect_video(path):
     metadata = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,avg_frame_rate,pix_fmt,codec_name", "-of", "json", str(path)))[
         "streams"
@@ -267,7 +297,10 @@ def main():
     parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging; higher counts require an accepted previous run")
     parser.add_argument("--capture-moe", action="store_true", help="Phase 15 one-block real routed expert capture, separate local PT file")
     parser.add_argument("--native-combine", action="store_true", help="Phase 15D/E packed 16/18-resident native weighted combine pilot")
+    parser.add_argument("--trim-vae-cache", action="store_true", help="Phase 15F same-count test: release unused PyTorch CUDA cache before VAE decoding")
     args = parser.parse_args()
+    if args.trim_vae_cache and (not args.native_combine or args.resident != 18):
+        parser.error("Pre-VAE cache trim requires the validated packed 18-resident native combine configuration")
     if args.native_combine and (not args.packed or args.resident not in {16, 18} or args.timing_only or args.capture_moe):
         parser.error("Native combine requires packed 16/18-resident profiled workload")
     if args.capture_moe and (not args.packed or args.resident != 12 or args.timing_only):
@@ -300,6 +333,10 @@ def main():
         config["lingbot_v100_native_moe_combine"] = True
         identity["workload"] = fingerprint(config, request)
         identity["native_combine_library_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
+    native_control_identity = dict(identity)
+    if args.trim_vae_cache:
+        config["lingbot_trim_cache_before_vae"] = True
+        identity["workload"] = fingerprint(config, request)
     previous = json.loads(args.previous.read_text()) if args.previous else None
     if inspect_video(phase12 / "vendored-onecat.mp4") != ANCHOR:
         raise RuntimeError("Phase 12 video failed decoded RGB24 anchor hash")
@@ -313,7 +350,9 @@ def main():
     assert_device(gpu)
     if gpu_pids() or gpu["used"] > 1024:
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
-    if args.native_combine and args.resident == 16:
+    if args.trim_vae_cache:
+        gate_vae_cache_trim(previous, native_control_identity, gpu)
+    elif args.native_combine and args.resident == 16:
         gate_native_combine(previous, control_identity, gpu)
     else:
         gate_candidate(args.resident, previous, identity, gpu)
@@ -321,7 +360,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_path = out.with_name(out.name + "-moe.pt") if args.capture_moe else None
@@ -391,7 +430,10 @@ def main():
             raise RuntimeError("GPU identity or idle status changed before inference")
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
-        summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only, args.packed, args.native_combine))
+        completed_log = log_file.read_text()
+        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine))
+        if args.trim_vae_cache:
+            summary.update(parse_vae_cache_boundary(completed_log))
         if capture_path is not None:
             if not capture_path.is_file() or "LingBot MoE operands saved:" not in log_file.read_text():
                 raise RuntimeError("Expected one real MoE capture")

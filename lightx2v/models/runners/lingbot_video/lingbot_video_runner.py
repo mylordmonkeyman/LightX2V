@@ -1,11 +1,13 @@
 import gc
 import math
 import os
+from time import perf_counter
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from lightx2v_platform.base.global_var import AI_DEVICE
 from loguru import logger
 
 from lightx2v.common.request import ImageState
@@ -19,7 +21,6 @@ from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.video_io import save_to_video
-from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -352,6 +353,20 @@ class LingBotVideoRunner(DefaultRunner):
             return {"images": outputs} if self.input_info.task == "t2i" else {"video": outputs}
         return {"images": None} if self.input_info.task == "t2i" else {"video": None}
 
+    @staticmethod
+    def _log_vae_boundary_memory(stage, device):
+        free, total = torch.cuda.mem_get_info(device)
+        mib = 2**20
+        logger.info(
+            "LingBot VAE cache boundary: stage={}, driver_used_mib={}, allocated_mib={}, reserved_mib={}, peak_allocated_mib={}, peak_reserved_mib={}",
+            stage,
+            (total - free) // mib,
+            torch.cuda.memory_allocated(device) // mib,
+            torch.cuda.memory_reserved(device) // mib,
+            torch.cuda.max_memory_allocated(device) // mib,
+            torch.cuda.max_memory_reserved(device) // mib,
+        )
+
     @ProfilingContext4DebugL1("RUN pipeline")
     def run_pipeline(self, input_info):
         self.input_info = input_info
@@ -359,7 +374,24 @@ class LingBotVideoRunner(DefaultRunner):
         self.set_latent_shape()
         logger.info(f"input_info: {self.input_info}")
         latents, generator = self.run_dit()
+        trim_cache = self.config.get("lingbot_trim_cache_before_vae", False)
+        if trim_cache:
+            if AI_DEVICE != "cuda" or not self.config.get("lingbot_video_reference_offload", False) or not self.config.get("vae_cpu_offload", False):
+                raise ValueError("Pre-VAE cache trim requires CUDA reference DiT and VAE offload")
+            device = torch.cuda.current_device()
+            torch.cuda.synchronize(device)
+            self._log_vae_boundary_memory("before_trim", device)
+            start = perf_counter()
+            torch.cuda.empty_cache()
+            logger.info("LingBot pre-VAE cache trim: seconds={:.6f}", perf_counter() - start)
+            # DiT peaks were already recorded by the transformer profile.
+            # Measure decoder-only allocator peaks after the trim.
+            torch.cuda.reset_peak_memory_stats(device)
+            self._log_vae_boundary_memory("after_trim", device)
         outputs = self.run_vae_decoder(latents)
+        if trim_cache:
+            torch.cuda.synchronize(device)
+            self._log_vae_boundary_memory("after_decode", device)
         self._save_outputs(outputs, input_info)
         outputs = self._finalize_pipeline_outputs(outputs, latents=latents, generator=generator)
         self.end_run()
