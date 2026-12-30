@@ -326,6 +326,35 @@ class LingBotVideoAutoencoderKLWan(LingBotVideoAutoencoderKLWanDecodeOnly):
         return LingBotVideoAutoencoderKLOutput(latent_dist=posterior)
 
 
+def _fp16_conv_forward(original):
+    """Only Conv3d inputs, weights and math use FP16; return FP32 to the model."""
+
+    def convert(value):
+        if isinstance(value, torch.Tensor) and value.is_floating_point():
+            return value.to(dtype=torch.float16)
+        return value
+
+    def forward(*args, **kwargs):
+        result = original(*(convert(arg) for arg in args), **{key: convert(value) for key, value in kwargs.items()})
+        return result.float()
+
+    return forward
+
+
+def enable_fp16_decoder_conv3d(model):
+    """Use the validated diagnostic Conv3d-only mixed-precision layout."""
+    nn.utils.convert_conv3d_weight_memory_format(model, torch.channels_last_3d)
+    count = 0
+    for conv in model.decoder.modules():
+        if isinstance(conv, nn.Conv3d):
+            conv.to(dtype=torch.float16)
+            conv.forward = _fp16_conv_forward(conv.forward)
+            count += 1
+    if not count:
+        raise RuntimeError("No decoder Conv3d layers to configure")
+    return count
+
+
 class LingBotVideoWanVAE:
     def __init__(self, config):
         self.config = config
@@ -364,6 +393,11 @@ class LingBotVideoWanVAE:
                 if missing_decoder:
                     raise ValueError(f"Reference VAE is missing decoder weights: {missing_decoder}")
         logger.info("LingBot VAE dtype={}, channels_last_3d={}", self.dtype, self.channels_last)
+        if self.config.get("lingbot_vae_fp16_conv3d", False):
+            if self.dtype != torch.float32 or not self.channels_last or AI_DEVICE != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+                raise ValueError("LingBot mixed decoder Conv3d requires an FP32 channels-last VAE on SM70 CUDA")
+            count = enable_fp16_decoder_conv3d(self.model)
+            logger.info("LingBot VAE mixed precision: FP16 decoder Conv3d count={}, FP32 outputs and other layers", count)
         self.model.eval().requires_grad_(False)
         self.latents_mean = torch.tensor(self.vae_config["latents_mean"], dtype=torch.float32).view(1, -1, 1, 1, 1)
         self.latents_std = torch.tensor(self.vae_config["latents_std"], dtype=torch.float32).view(1, -1, 1, 1, 1)
