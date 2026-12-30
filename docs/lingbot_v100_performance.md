@@ -867,3 +867,40 @@ request, boot/affinity/GPU checks and residency; no new free-memory
 margin. Do not increase residency until the full-video measurement.
 GPU execution of the integration is pending; the isolated kernel
 is already compiled and validated on the real V100 capture.
+
+### Phase 15D result — accepted full video
+
+Archive `performance-phase15d-r16-profile-20261230-222838.zip`,
+commit `20c13e6fade778380f17dda4e423cbdd26088e0d`. Exact decoded
+Phase 12 RGB24 hash; 192 native combine calls across four steps.
+16-resident DiT 35.234 vs 35.892 s, cumulative FFN 9.004 vs
+10.406 s, total 77.408 vs 77.237 s (no demonstrated whole-run
+speedup). DiT allocator peak allocated/reserved 26418/26990 MiB
+vs 28481/29370 MiB. Whole-run sampled driver peak 29782 vs
+30002 MiB; maximum 57 C, 200 W configured. High driver readings
+occur late around VAE decoding, indicating the allocator
+reservation during DiT is not necessarily the whole-run peak.
+Do not infer 2.3 GiB additional whole-run VRAM headroom.
+
+### Phase 15E — same native combine, 18 resident blocks
+
+Advance the native-combine sweep from its accepted 16-resident
+run by two blocks, using the original capacity gate, exact
+workload/binary hash, same GPU/boot/affinity and launcher-only
+revision allowance. Observed driver peak + 2400 MiB is 32182 MiB
+versus 32768 MiB physical capacity; this is a planning estimate,
+not a guarantee. No new free-memory margin, no change to the
+6 GiB model preflight, no change to inference code. Previous
+Phase 14 18-resident run was accepted at driver peak 32382 MiB.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine \
+ --previous reference-results/performance-phase15d-r16-profile-20261230-222838/summary.json
+```
+
+Reuse the Phase 15D library, do not rebuild it: the benchmark
+verifies its binary SHA256 matches the previous run. Compare to
+both Phase 15D 16 and Phase 14 18. Next, separately test explicit
+cache release between DiT resident cleanup and VAE decode, with
+phase-level driver and PyTorch memory logging. Do not conflate
+a cache release with increasing static residency.

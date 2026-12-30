@@ -71,6 +71,24 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.gate_native_combine(dict(previous, **changed), identity, gpu)
 
+    def test_native_residency_progression(self):
+        identity = dict(commit="a" * 40, workload="native", native_combine_library_sha256="binary")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            accepted=True,
+            decoded_sha256=bench.ANCHOR,
+            resident_blocks=16,
+            gpu_uuid="GPU-test",
+            gpu_total_mib=32768,
+            driver_peak_used_mib=29782,
+            peak_reserved_mib=26990,
+        )
+        bench.gate_candidate(18, previous, identity, gpu)
+        for changed in ({"native_combine_library_sha256": "other"}, {"workload": "reference"}, {"driver_peak_used_mib": 31000}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_candidate(18, dict(previous, **changed), identity, gpu)
+
     def test_launcher_only_revision(self):
         old, new = "a" * 40, "b" * 40
         with patch.object(bench, "command", side_effect=[old, "scripts/lingbot_video/benchmark_v100_residency.py\ndocs/lingbot_v100_performance.md"]):

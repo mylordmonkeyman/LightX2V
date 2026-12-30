@@ -266,10 +266,10 @@ def main():
     parser.add_argument("--timing-only", action="store_true", help="Disable both block/component profiles; use matched control")
     parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging; higher counts require an accepted previous run")
     parser.add_argument("--capture-moe", action="store_true", help="Phase 15 one-block real routed expert capture, separate local PT file")
-    parser.add_argument("--native-combine", action="store_true", help="Phase 15D same-count packed 16-resident native weighted combine pilot")
+    parser.add_argument("--native-combine", action="store_true", help="Phase 15D/E packed 16/18-resident native weighted combine pilot")
     args = parser.parse_args()
-    if args.native_combine and (not args.packed or args.resident != 16 or args.timing_only or args.capture_moe):
-        parser.error("Native combine A/B uses the packed 16-resident profiled workload")
+    if args.native_combine and (not args.packed or args.resident not in {16, 18} or args.timing_only or args.capture_moe):
+        parser.error("Native combine requires packed 16/18-resident profiled workload")
     if args.capture_moe and (not args.packed or args.resident != 12 or args.timing_only):
         parser.error("MoE capture uses the packed 12-resident diagnostic workload")
     phase12 = args.phase12.resolve()
@@ -313,7 +313,7 @@ def main():
     assert_device(gpu)
     if gpu_pids() or gpu["used"] > 1024:
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
-    if args.native_combine:
+    if args.native_combine and args.resident == 16:
         gate_native_combine(previous, control_identity, gpu)
     else:
         gate_candidate(args.resident, previous, identity, gpu)
@@ -321,7 +321,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'15d' if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_path = out.with_name(out.name + "-moe.pt") if args.capture_moe else None
