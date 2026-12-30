@@ -394,3 +394,17 @@ Built with ❤️ by the LightX2V team
 
 - [V100 FP16 TP4 workflow](docs/minimax_h3_v100_tp4.md)
 - [Original fork benchmark](docs/minimax_h3_v100_tp4_benchmark.md)
+
+## Tesla V100 / LingBot and third-party licensing
+
+- [LingBot V100 performance guide](docs/lingbot_v100_performance.md)
+- [Build the vendored 1CatRT dense attention kernel](third_party/onecatrt/README.md)
+
+Original LightX2V code retains its [Apache-2.0 license](LICENSE).
+The 1CatRT attention source in `third_party/onecatrt/` is copyright
+(c) 2025-2026 1CatAI and contributors and is separately licensed under
+[MITNC-1.0](third_party/onecatrt/LICENSE) (MIT + NO CLAUDE), including
+its notice and redistribution conditions. See the upstream
+[NOTICE](third_party/onecatrt/NOTICE) for attribution and applicable
+third-party licenses. The 1CatRT bundle is not relicensed under
+Apache-2.0.
