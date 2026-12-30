@@ -33,6 +33,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if (count or self.reference_prefetch) and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot reference residency requires reference CPU block offload")
         self.reference_resident_blocks = {}
+        self.profile_components = config.get("lingbot_profile_components", False)
+        self.component_events = []
+        if self.profile_components and not config.get("lingbot_video_reference_offload", False):
+            raise ValueError("LingBot component profiling requires reference offload")
 
     def _attention(self, weights, hidden_states, rotary_emb):
         q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
@@ -110,11 +114,24 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         scale_msa, scale_mlp = 1.0 + scale_msa, 1.0 + scale_mlp
 
         attn_in = (weights.norm1.apply(hidden_states) * scale_msa + shift_msa).to(self.compute_dtype)
+        if self.profile_components:
+            attn_start = torch.cuda.Event(enable_timing=True)
+            attn_end = torch.cuda.Event(enable_timing=True)
+            ffn_start = torch.cuda.Event(enable_timing=True)
+            ffn_end = torch.cuda.Event(enable_timing=True)
+            attn_start.record()
         attn_out = self._attention(weights, attn_in, rotary_emb)
+        if self.profile_components:
+            attn_end.record()
         hidden_states = hidden_states + (gate_msa * weights.norm_post_attn.apply(attn_out)).to(hidden_states.dtype)
 
         ffn_in = (weights.norm2.apply(hidden_states) * scale_mlp + shift_mlp).to(self.compute_dtype)
+        if self.profile_components:
+            ffn_start.record()
         ffn_out = self._ffn(weights, ffn_in)
+        if self.profile_components:
+            ffn_end.record()
+            self.component_events.append((attn_start, attn_end, ffn_start, ffn_end))
         hidden_states = hidden_states + (gate_mlp * weights.norm_post_ffn.apply(ffn_out)).to(hidden_states.dtype)
         return hidden_states
 
@@ -132,6 +149,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             # The synchronous path remains the default; prefetch is opt-in.
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
+            self.component_events.clear()
             profile = self.config.get("lingbot_profile_block_staging", False)
             copy_seconds = bind_seconds = compute_seconds = 0.0
             staged_bytes = transferred = resident_hits = 0
@@ -207,6 +225,15 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block
+            if self.profile_components:
+                logger.info(
+                    "LingBot component profile: tokens={}, blocks={}, attention_s={:.3f}, ffn_s={:.3f}",
+                    hidden_states.shape[0],
+                    len(self.component_events),
+                    sum(a.elapsed_time(b) for a, b, _, _ in self.component_events) / 1000,
+                    sum(c.elapsed_time(d) for _, _, c, d in self.component_events) / 1000,
+                )
+                self.component_events.clear()
             if profile:
                 logger.info(
                     "LingBot staging profile: blocks={}, transferred={}, resident_hits={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}, allocated_GiB={:.3f}, process_peak_GiB={:.3f}",

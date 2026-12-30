@@ -40,8 +40,8 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
             )
             if any(config.get(name, False) for name in unsupported):
                 raise NotImplementedError("Reference offload supports only private, unquantized, eager single-GPU inference.")
-            if config.get("attn_type") != "torch_sdpa" or config.get("moe_backend") != "torch_expert_loop":
-                raise ValueError("Reference offload requires torch_sdpa and torch_expert_loop.")
+            if config.get("attn_type") != "torch_sdpa" or config.get("moe_backend") not in {"torch_expert_loop", "torch_expert_bulk"}:
+                raise ValueError("Reference offload requires torch_sdpa and torch_expert_loop or torch_expert_bulk.")
             if lora_path is not None or config.get("lora_mode", "merge") != "merge":
                 raise NotImplementedError("Reference offload supports merged LoRA only.")
         super().__init__(model_path, config, device, None, lora_path, lora_strength)

@@ -1076,6 +1076,45 @@ class TorchExpertLoopFusedMoE(_TorchFusedMoE):
         return permuted_output
 
 
+@FUSED_MOE_REGISTER("torch_expert_bulk")
+class TorchExpertBulkFusedMoE(TorchExpertLoopFusedMoE):
+    """Keep per-expert GEMMs but combine the split SwiGLU elementwise launches."""
+
+    def _run_experts(
+        self,
+        permuted_input: torch.Tensor,
+        permuted_experts: torch.Tensor | None,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        fc1_weights = self.fc1_weights
+        fc2_weights = self.fc2_weights
+        gate_weights = self.fc1_gate_weights
+        if not self.split_swiglu or self.fc1_biases[0] is not None or self.fc2_biases[0] is not None:
+            raise ValueError("torch_expert_bulk requires unbiased split SwiGLU experts")
+
+        rows = permuted_input.shape[0]
+        projected = permuted_input.new_empty((rows, fc1_weights[0].shape[0]))
+        gate = torch.empty_like(projected)
+        output = permuted_input.new_empty((rows, self.output_size))
+        spans = []
+        start = 0
+        for idx, count in enumerate(counts.cpu().tolist()):
+            end = start + count
+            if count:
+                spans.append((idx, start, end))
+                expert_input = permuted_input[start:end]
+                torch.mm(expert_input, fc1_weights[idx].t(), out=projected[start:end])
+                torch.mm(expert_input, gate_weights[idx].t(), out=gate[start:end])
+            start = end
+
+        # Same FP16 SiLU and multiply, with a single full-route launch each.
+        projected = self._activate(projected, gate)
+        del gate
+        for idx, start, end in spans:
+            torch.mm(projected[start:end], fc2_weights[idx].t(), out=output[start:end])
+        return output
+
+
 def _stack_local_experts(tensors):
     if torch.is_tensor(tensors):
         return tensors.contiguous()
@@ -1127,7 +1166,7 @@ def _validate_packed_local_experts(
 
 
 def create_local_fused_moe(
-    backend: Literal["flashinfer", "npu_grouped_mm", "metax_mctlass_moe", "torch_grouped_mm", "torch_expert_loop"],
+    backend: Literal["flashinfer", "npu_grouped_mm", "metax_mctlass_moe", "torch_grouped_mm", "torch_expert_loop", "torch_expert_bulk"],
     fc1_weight: torch.Tensor | Sequence[torch.Tensor],
     fc2_weight: torch.Tensor | Sequence[torch.Tensor],
     activation: FusedMoEActivation,
@@ -1136,7 +1175,7 @@ def create_local_fused_moe(
     tune_max_num_tokens: int = 8192,
     fc1_gate_weight: torch.Tensor | Sequence[torch.Tensor] | None = None,
 ) -> FusedMoETemplate:
-    if backend in {"torch_expert_loop", "torch_grouped_mm"}:
+    if backend in {"torch_expert_loop", "torch_grouped_mm", "torch_expert_bulk"}:
         return FUSED_MOE_REGISTER[backend](
             fc1_weight,
             fc2_weight,

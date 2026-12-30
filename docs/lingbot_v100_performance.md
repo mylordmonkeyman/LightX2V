@@ -75,3 +75,24 @@ Profile interpretation: `LingBot async profile` reports aggregate CPU packing wa
 This pilot is experimental until tested on the V100, including decoded-pixel parity.
 
 Development checks: Python compilation, direct Ruff and diff whitespace checks passed; mocked stream/tensor scheduling verified 48/36/36/36 transfers, ordering and failure cleanup. Full pre-commit initialization again failed GitHub certificate verification. No CUDA hardware in the development workspace; actual DMA overlap, pinned memory use, peak VRAM, speed and parity remain unverified.
+
+## Phase 3 — V100 result
+
+Archive: `lingbot-performance-phase3.zip`, commit `8b5a78c96b1599df619990053d21221364945a35`. GPU log confirms persistence enabled and a 200 W configured power limit. Same frozen 49-frame reference, 12 resident blocks, async prefetch enabled. All 58,705,920 decoded RGB24 channel values match the original quality video exactly (decoded SHA-256 for both: `5fc3f88b0f626571bd87147c07473f6fb0b416ad709a667c0f9dc8a8f85e7616`).
+
+| Step | Transferred blocks | Host pack s | DMA s | Ready wait s | Compute s | Infer main s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 48 | 4.432 | 5.449 | 0.121 | 10.285 | 15.245 |
+| 2 | 36 | 2.473 | 4.030 | 0.000 | 9.993 | 12.619 |
+| 3 | 36 | 2.229 | 4.042 | 0.000 | 9.982 | 12.347 |
+| 4 | 36 | 2.286 | 4.028 | 0.000 | 9.938 | 12.357 |
+
+One pinned host slot 1.166 GiB, process peak allocated GPU memory 23.149 GiB. Total DiT 52.676 s, total generation 107.571 s (load 18.753 s, encoder 10.648 s, VAE 19.596 s). Resident cache released before VAE. Compared with phase 2, 36.3% shorter DiT and 21.5% shorter end-to-end; original single-run reference 137.539 s and 207.673 s respectively (2.61x DiT, 1.93x overall). The four DMA sums are 17.549 s versus 42.163 s synchronous H2D wall time in phase 2, different timing bases. The exposed ready wait is only 0.121 s on the first pass and rounds to zero on subsequent passes. Host packing remains 11.420 s. No further copy optimization is prioritized over measuring the compute split.
+
+## Phase 4 — bulk split SwiGLU pilot and compute breakdown
+
+Baseline remains phase 3. Opt-in `moe_backend: "torch_expert_bulk"` is restricted to unbiased split SwiGLU. It retains the same per-expert GEMMs, counts, routing, FP16 precision, activation function, and FP32 combine. Instead of performing each expert's SiLU/multiply individually, the backend fills full-route value/gate projection buffers, evaluates SwiGLU across all routed rows, then runs the per-expert down projections. This is **not** true grouped GEMM and does not remove the per-expert matrix-multiply launches. Changes to CUDA GEMM output buffers and activation launch geometry can still alter numerics; exact parity must be checked on the GPU. Full-route FP16 projection buffers increase temporary memory; monitor peak allocation.
+
+Optional `lingbot_profile_components: true` records CUDA events around the attention and FFN calls in each streamed block, aggregating per pass. Attention includes projections, normalization, RoPE, attention and output projection. FFN includes router, dispatch, expert compute, shared expert and combine. These are compute-stream elapsed intervals, including possible launch gaps, not exclusive kernel sums. Neither includes outer modulation/residuals or host packing. Compare the old and new backend with the same profile flags, reference inputs, 12 residents, async staging and 200 W cap; preserve the existing default and only accept the new backend after real-device parity/speed checks.
+
+Development checks: Python compilation and diff checks passed, direct Ruff has the same six preexisting findings in fused_moe.py and no findings in changed LingBot files. NumPy-backed execution of the two exact expert-loop bodies with mock FP16 GEMM and activation yielded identical arrays in three 128-expert cases, including empty routes. No real CUDA tests in workspace. Full pre-commit initialization remains blocked by certificate verification.
