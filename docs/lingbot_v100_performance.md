@@ -215,3 +215,34 @@ benefit in this isolated benchmark. Next: replay actual post-RoPE activations,
 then test the frozen video with a separately selected optional backend if
 accuracy and licensing permit. The source bears LicenseRef-MITNC-1.0;
 review license before distribution or commercial use.
+
+## Phase 8 — actual post-RoPE operands
+
+User-reported real capture, shape (1,20896,16,128), FP16, torch 2.10.0+cu129,
+V100. Chunk4096 118.388 ms, exact; external 1CatRT 58.840 ms, finite,
+mean absolute error 3.1502481e-05, max absolute error 0.015625, relative RMS
+0.00014880711; graph 58.631 ms, identical reported errors. Benchmark peak
+allocation 0.496 GiB SDPA versus 0.721 GiB external (graph 0.400 GiB).
+Real single-layer attention is 2.012x faster; relative RMS 0.01488%.
+This is not an end-to-end generation or decoded-quality result.
+
+## Phase 9 — external dense adapter pilot
+
+Opt-in `lingbot_attention_layout: "external"` on the reference CPU-offload
+path; default/native and chunked SDPA remain unchanged. Operator sets
+`LINGBOT_EXTERNAL_ATTENTION_ADAPTER=module:function` in the process environment
+and puts their trusted locally built module on PYTHONPATH. Config cannot name
+arbitrary Python modules. No external kernel is downloaded, bundled, or imported
+unless selected. FP16, SM70 and D128 only, equal Q/K/V shapes, full noncausal
+attention and standard scale. Adapter must return BSHD tensor on the same device
+and dtype, reshaped to the normal projection input. Fail explicitly on invalid
+configuration or output; do not silently benchmark a fallback. No graph capture
+in the full path. No licensing permission for upstream kernel redistribution
+is implied. Test the locally compiled library with the existing cu126 environment
+using Phase 8 capture first; if incompatible, stop rather than change the
+baseline. Compare same environment, four steps, 12 residents, threaded prefetch,
+FP32 sensitive layers, 200 W, same seed/prompt and VAE. Record total, DiT, peak
+VRAM and decoded-pixel differences, then visually review the videos; approximate
+attention cannot promise bitwise parity. Development checks: Python compilation,
+mock adapter shape/scale dispatch and invalid input/output rejection passed;
+real GPU integration not yet tested.
