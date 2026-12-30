@@ -143,6 +143,24 @@ def gate_candidate(count, previous, identity, sample):
         raise RuntimeError(f"Projected memory exceeds device capacity; cannot try {count} residents; stop the sweep")
 
 
+def gate_native_combine(previous, control_identity, sample):
+    # This is a same-count operator A/B, not an increasing-residency sweep.
+    if (
+        not previous
+        or not previous.get("accepted")
+        or previous.get("diagnostic_timing_not_comparable")
+        or previous.get("decoded_sha256") != ANCHOR
+        or previous.get("resident_blocks") != 16
+        or previous.get("commit") != "a266550ba97271fed7109a94832254e00632b118"
+    ):
+        raise RuntimeError("Provide the accepted Phase 14 packed 16-resident control summary")
+    for key in ("workload", "timing_only", "cpu_affinity", "boot_id"):
+        if previous.get(key) != control_identity[key]:
+            raise RuntimeError(f"Control run mismatch: {key}")
+    if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
+        raise RuntimeError("Control run used another GPU")
+
+
 def inspect_video(path):
     metadata = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,avg_frame_rate,pix_fmt,codec_name", "-of", "json", str(path)))[
         "streams"
@@ -163,13 +181,17 @@ def stage_times(log):
     return result
 
 
-def validate_log(log, count, timing_only, packed=False):
+def validate_log(log, count, timing_only, packed=False, native_combine=False):
     if "eager 1CatRT (vendored kernel)" not in log or "LingBot VAE mixed precision: FP16 decoder Conv3d" not in log:
         raise RuntimeError("Expected vendored attention and mixed VAE not confirmed")
     if f"LingBot reference residency: count={count}," not in log:
         raise RuntimeError("Requested residency not confirmed")
     if packed and ("LingBot packed reference staging: one pinned block, two reusable device slots" not in log or (not timing_only and log.count("LingBot packed staging profile:") != 4)):
         raise RuntimeError("Packed staging backend not confirmed")
+    if native_combine:
+        calls = [int(x) for x in re.findall(r"LingBot native SM70 weighted combine cumulative calls: (\d+)", log)]
+        if "LingBot native SM70 weighted combine active" not in log or len(calls) != 4 or not all(b > a for a, b in zip([0] + calls, calls)):
+            raise RuntimeError("Native SM70 weighted combine not confirmed across four steps")
     times = stage_times(log)
     if len(times.get("infer_main", [])) != 4 or any(len(times.get(key, [])) != 1 for key in ("Run DiT", "Run VAE Decoder", "Total Cost")):
         raise RuntimeError("Missing or unexpected stage timings")
@@ -244,7 +266,10 @@ def main():
     parser.add_argument("--timing-only", action="store_true", help="Disable both block/component profiles; use matched control")
     parser.add_argument("--packed", action="store_true", help="Phase 14 packed reusable staging; higher counts require an accepted previous run")
     parser.add_argument("--capture-moe", action="store_true", help="Phase 15 one-block real routed expert capture, separate local PT file")
+    parser.add_argument("--native-combine", action="store_true", help="Phase 15D same-count packed 16-resident native weighted combine pilot")
     args = parser.parse_args()
+    if args.native_combine and (not args.packed or args.resident != 16 or args.timing_only or args.capture_moe):
+        parser.error("Native combine A/B uses the packed 16-resident profiled workload")
     if args.capture_moe and (not args.packed or args.resident != 12 or args.timing_only):
         parser.error("MoE capture uses the packed 12-resident diagnostic workload")
     phase12 = args.phase12.resolve()
@@ -267,6 +292,14 @@ def main():
         cpu_affinity=sorted(os.sched_getaffinity(0)),
         boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
     )
+    control_identity = dict(identity)
+    if args.native_combine:
+        library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_moe_combine.so"
+        if not library.is_file():
+            raise RuntimeError("Build the native SM70 combine library before running")
+        config["lingbot_v100_native_moe_combine"] = True
+        identity["workload"] = fingerprint(config, request)
+        identity["native_combine_library_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
     previous = json.loads(args.previous.read_text()) if args.previous else None
     if inspect_video(phase12 / "vendored-onecat.mp4") != ANCHOR:
         raise RuntimeError("Phase 12 video failed decoded RGB24 anchor hash")
@@ -280,12 +313,15 @@ def main():
     assert_device(gpu)
     if gpu_pids() or gpu["used"] > 1024:
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
-    gate_candidate(args.resident, previous, identity, gpu)
+    if args.native_combine:
+        gate_native_combine(previous, control_identity, gpu)
+    else:
+        gate_candidate(args.resident, previous, identity, gpu)
 
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'15d' if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_path = out.with_name(out.name + "-moe.pt") if args.capture_moe else None
@@ -295,6 +331,10 @@ def main():
         config["lingbot_moe_capture_path"] = str(capture_path)
     log_file = out / "combined.log"
     summary = dict(identity, gpu_uuid=gpu["uuid"], gpu_total_mib=gpu["total"], resident_blocks=args.resident, accepted=False, phase12_timings_s=stage_times(original_log))
+    if args.native_combine:
+        summary["control_commit"] = previous["commit"]
+        summary["control_timings_s"] = previous["timings_s"]
+        summary["control_driver_peak_used_mib"] = previous["driver_peak_used_mib"]
     if capture_path is not None:
         summary["moe_capture_path"] = str(capture_path)
         summary["diagnostic_timing_not_comparable"] = True
@@ -351,7 +391,7 @@ def main():
             raise RuntimeError("GPU identity or idle status changed before inference")
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
-        summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only, args.packed))
+        summary.update(validate_log(log_file.read_text(), args.resident, args.timing_only, args.packed, args.native_combine))
         if capture_path is not None:
             if not capture_path.is_file() or "LingBot MoE operands saved:" not in log_file.read_text():
                 raise RuntimeError("Expected one real MoE capture")

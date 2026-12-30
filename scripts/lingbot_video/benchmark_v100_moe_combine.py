@@ -1,7 +1,6 @@
 """Phase 15C: replay an SM70 fused weighted gather on real routed expert outputs."""
 
 import argparse
-import ctypes as ct
 import json
 import os
 from pathlib import Path
@@ -10,40 +9,9 @@ import torch
 from benchmark_v100_grouped_moe import benchmark
 from benchmark_v100_residency import assert_device, gpu_pids, gpu_sample
 
+from lightx2v.models.networks.lingbot_video.infer.v100_moe_combine import NativeCombine
+
 MODES = ("sequential_fma", "sequential_mul_add", "balanced_tree", "four_partial_fma")
-
-
-class NativeCombine:
-    def __init__(self, path):
-        self.lib = ct.CDLL(str(path.resolve()))
-        self.call = self.lib.lingbot_v100_combine
-        self.call.argtypes = [ct.c_void_p] * 5 + [ct.c_int, ct.c_int, ct.c_void_p]
-        self.call.restype = ct.c_int
-
-    def __call__(self, permuted, order, scales, mode):
-        tokens, topk = scales.shape
-        if topk != 8 or permuted.shape != (tokens * 8, 2048) or order.shape != (tokens * 8,):
-            raise ValueError("Pilot requires hidden=2048, top-k=8")
-        for tensor, dtype in ((permuted, torch.float16), (order, torch.int64), (scales, torch.float32)):
-            if tensor.dtype != dtype or not tensor.is_contiguous() or tensor.device != permuted.device or not tensor.is_cuda:
-                raise ValueError("Unexpected combine tensor layout")
-        inverse = torch.empty_like(order, dtype=torch.int32)
-        output = torch.empty((tokens, 2048), dtype=permuted.dtype, device=permuted.device)
-        # All inputs and scratch are on the current CUDA stream, including
-        # torch's allocator lifetime for inverse after this function returns.
-        status = self.call(
-            permuted.data_ptr(),
-            order.data_ptr(),
-            scales.data_ptr(),
-            inverse.data_ptr(),
-            output.data_ptr(),
-            tokens,
-            mode,
-            torch.cuda.current_stream().cuda_stream,
-        )
-        if status:
-            raise RuntimeError(f"Native combine CUDA launch error {status}")
-        return output
 
 
 def reference_combine(permuted, order, scales):

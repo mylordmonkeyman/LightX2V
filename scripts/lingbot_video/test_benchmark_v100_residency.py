@@ -53,6 +53,24 @@ class ResidencyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bench.gate_candidate(16, previous, identity, gpu)
 
+    def test_native_same_count_gate(self):
+        identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            accepted=True,
+            resident_blocks=16,
+            decoded_sha256=bench.ANCHOR,
+            commit="a266550ba97271fed7109a94832254e00632b118",
+            gpu_uuid="GPU-test",
+            gpu_total_mib=32768,
+            driver_peak_used_mib=30002,
+        )
+        bench.gate_native_combine(previous, identity, gpu)
+        for changed in ({"resident_blocks": 14}, {"accepted": False}, {"workload": "other"}, {"commit": "other"}, {"gpu_uuid": "other"}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_native_combine(dict(previous, **changed), identity, gpu)
+
     def test_launcher_only_revision(self):
         old, new = "a" * 40, "b" * 40
         with patch.object(bench, "command", side_effect=[old, "scripts/lingbot_video/benchmark_v100_residency.py\ndocs/lingbot_v100_performance.md"]):
@@ -79,6 +97,10 @@ class ResidencyTests(unittest.TestCase):
             bench.validate_log(log, 14, False, packed=True)
         packed_log = log + "LingBot packed reference staging: one pinned block, two reusable device slots\n" + "LingBot packed staging profile:\n" * 4
         self.assertEqual(bench.validate_log(packed_log, 14, False, packed=True)["peak_reserved_mib"], 25.5 * 1024)
+        native_log = packed_log + "LingBot native SM70 weighted combine active\n" + "".join(f"LingBot native SM70 weighted combine cumulative calls: {48 * i}\n" for i in range(1, 5))
+        bench.validate_log(native_log, 14, False, packed=True, native_combine=True)
+        with self.assertRaisesRegex(RuntimeError, "Native SM70 weighted combine"):
+            bench.validate_log(packed_log, 14, False, packed=True, native_combine=True)
         for bad in (log.replace("transferred=34", "transferred=36"), log.replace("vendored kernel", "fallback"), log.replace("process_peak_reserved_GiB", "missing")):
             with self.assertRaises(RuntimeError):
                 bench.validate_log(bad, 14, False)

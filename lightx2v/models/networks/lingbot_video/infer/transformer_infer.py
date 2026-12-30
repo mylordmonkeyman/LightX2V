@@ -57,6 +57,24 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_captured = False
         self.moe_capture_path = config.get("lingbot_moe_capture_path")
         self.moe_captured = False
+        self.native_moe_combine = None
+        self.native_moe_combine_calls = 0
+        if config.get("lingbot_v100_native_moe_combine", False):
+            if (
+                self.compute_dtype != torch.float16
+                or self.hidden_size != 2048
+                or self.top_k != 8
+                or config.get("moe_backend") != "torch_expert_loop"
+                or not config.get("cpu_offload", False)
+                or not config.get("lingbot_video_reference_offload", False)
+                or not torch.cuda.is_available()
+                or torch.cuda.get_device_capability() != (7, 0)
+                or self.moe_capture_path
+            ):
+                raise ValueError("Native LingBot combine requires eager SM70 FP16 reference expert-loop inference with hidden=2048, top-k=8")
+            from lightx2v.models.networks.lingbot_video.infer.v100_moe_combine import NativeCombine
+
+            self.native_moe_combine = NativeCombine()
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
@@ -207,7 +225,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
     def _moe(self, weights, hidden_states):
         top_indices, top_scores = self._route(weights, hidden_states)
-        output = weights.fused_moe.apply(hidden_states, top_indices, top_scores)
+        if self.native_moe_combine is None:
+            output = weights.fused_moe.apply(hidden_states, top_indices, top_scores)
+        else:
+            output = weights.fused_moe.apply(hidden_states, top_indices, top_scores, route_combine=self.native_moe_combine)
+            self.native_moe_combine_calls += 1
+            if self.native_moe_combine_calls == 1:
+                logger.info("LingBot native SM70 weighted combine active")
         if self.moe_capture_path and not self.moe_captured:
             capture_routed_moe(self.moe_capture_path, weights.fused_moe, hidden_states, top_indices, top_scores, output)
             self.moe_captured = True
@@ -351,6 +375,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block
+            if self.native_moe_combine is not None:
+                logger.info("LingBot native SM70 weighted combine cumulative calls: {}", self.native_moe_combine_calls)
             if self.profile_components:
                 logger.info(
                     "LingBot component profile: tokens={}, blocks={}, attention_s={:.3f}, ffn_s={:.3f}",

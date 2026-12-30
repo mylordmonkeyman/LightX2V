@@ -824,3 +824,46 @@ dependencies or model load. Use same-stream scratch allocation
 and four-minute external timeout. The local development
 environment has no nvcc or GPU; compilation and CUDA numerical
 verification are pending on mdsserver.
+
+### Phase 15C result — accept for full-video validation
+
+Archive `performance-phase15c-combine-20261230-222223.zip`, commit
+`7acc1c9e368fa197ba122b4dfc3f2393c804a5b5`. Sequential FMA and
+sequential mul/add both exactly match all 42,795,008 elements.
+Balanced tree and four partial FMA differ and are rejected.
+Combine median 8.454 -> 1.181 ms (7.16x); full routed MoE
+41.583 -> 34.914 ms (1.191x); full replay peaks allocated
+4842.271 -> 2662.134 MiB and reserved 4896 -> 2690 MiB.
+These are isolated replay measurements, not whole-video peaks.
+CUDA compiled for SM70 with nonfatal architecture/unreachable
+diagnostic warnings.
+
+### Phase 15D — opt-in production validation at fixed residency
+
+Reuse the same native source and Python wrapper (mode 0, sequential
+FP32 FMA). A keyword-only combine callback on the existing Torch
+expert loop preserves its input checks, routing/permutation,
+recording, expert projection/activation, and result allocation.
+The callback writes directly into that result. Only the LingBot
+FP16 SM70 reference-offload path with hidden=2048 and top-8 may opt
+in, using `lingbot_v100_native_moe_combine`. The existing default
+paths do not load the library or change reduction. Missing library
+or an unsupported layout fails explicitly. Load from the fixed
+local .so path, not an arbitrary request path. The invocation log
+confirms the path actually runs on all four denoising steps.
+
+Build and run with the previously accepted same-count control:
+```bash
+/usr/local/cuda-12.8/bin/nvcc -O3 -arch=sm_70 -shared -Xcompiler=-fPIC \
+ scripts/lingbot_video/v100_moe_combine.cu \
+ -o lightx2v/models/networks/lingbot_video/infer/libv100_moe_combine.so
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 16 --packed --native-combine \
+ --previous reference-results/performance-phase14-r16-profile-20261230-215414/summary.json
+```
+Compare the exact Phase 12 decoded hash, DiT 35.892 s and driver
+peak 30002 MiB from the fixed 16-resident Phase 14 control; record
+kernel binary SHA256 and timings. Same 200 W cap, profiling,
+request, boot/affinity/GPU checks and residency; no new free-memory
+margin. Do not increase residency until the full-video measurement.
+GPU execution of the integration is pending; the isolated kernel
+is already compiled and validated on the real V100 capture.
