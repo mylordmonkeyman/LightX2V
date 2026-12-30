@@ -45,14 +45,14 @@ def measure(fn, warmup, repeats, graph):
         if not graph:
             out = value
         times.append(start.elapsed_time(end))
-    print(f"median_ms={statistics.median(times):.3f} min_ms={min(times):.3f} max_ms={max(times):.3f} peak_GiB={torch.cuda.max_memory_allocated()/2**30:.3f}", flush=True)
+    print(f"median_ms={statistics.median(times):.3f} min_ms={min(times):.3f} max_ms={max(times):.3f} peak_GiB={torch.cuda.max_memory_allocated() / 2**30:.3f}", flush=True)
     return out
 
 
 @torch.inference_mode()
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--backend", choices=["native", "chunk4096", "ai-bond", "adapter"], default="chunk4096")
+    p.add_argument("--backend", choices=["native", "chunk4096", "ai-bond", "onecat", "adapter"], default="chunk4096")
     p.add_argument("--adapter", help="module:function accepting q,k,v [B,S,H,D], scale, causal=False, returning same layout")
     p.add_argument("--capture", help="trusted local .pt file from LingBot's diagnostic")
     p.add_argument("--seq", type=int, default=20896)
@@ -77,18 +77,23 @@ def main():
         raise ValueError("Expected equal-shaped FP16 Q/K/V")
     print(f"GPU={torch.cuda.get_device_name()} torch={torch.__version__} CUDA={torch.version.cuda} shape={tuple(q.shape)} capture={bool(a.capture)} backend={a.backend} graph={a.graph}", flush=True)
     if a.backend in ("native", "chunk4096"):
+
         def fn():
             return sdpa(q, k, v, 4096 if a.backend == "chunk4096" else 0)
     else:
         if a.backend == "ai-bond":
             from flash_attn_v100 import flash_attn_func
+        elif a.backend == "onecat":
+            from lightx2v.models.networks.lingbot_video.infer.onecat_adapter import attention as flash_attn_func
         else:
             if not a.adapter:
                 p.error("--adapter is required for adapter backend")
             module, name = a.adapter.split(":", 1)
             flash_attn_func = getattr(importlib.import_module(module), name)
+
         def fn():
             return flash_attn_func(q, k, v, softmax_scale=1 / math.sqrt(q.shape[-1]), causal=False)
+
     out = measure(fn, a.warmup, a.repeats, a.graph)
     if out.shape != ref.shape or out.dtype != ref.dtype:
         raise ValueError(f"Unexpected output shape/dtype {out.shape} {out.dtype}")
