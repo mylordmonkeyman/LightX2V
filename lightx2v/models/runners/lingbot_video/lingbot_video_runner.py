@@ -301,8 +301,10 @@ class LingBotVideoRunner(DefaultRunner):
     def _run_dit_local(self, total_steps=None):
         self.model.scheduler.prepare(self.input_info)
         self._apply_condition_latent()
-        latents, generator = self.run(total_steps)
-        return latents, generator
+        try:
+            return self.run(total_steps)
+        finally:
+            self.model.transformer_infer.release_reference_residents()
 
     def run(self, total_steps=None):
         if total_steps is None:

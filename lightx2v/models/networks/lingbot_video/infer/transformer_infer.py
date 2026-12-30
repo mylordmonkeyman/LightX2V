@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
@@ -24,6 +25,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.topk_group = config.get("topk_group", 2)
         self.route_scale = float(config.get("routed_scaling_factor", 2.5))
         self.init_compile(config)
+        count = config.get("lingbot_reference_resident_blocks", 0)
+        self.reference_resident_indices = uniform_resident_indices(int(config["depth"]), count)
+        if count and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
+            raise ValueError("LingBot reference residency requires reference CPU block offload")
+        self.reference_resident_blocks = {}
 
     def _attention(self, weights, hidden_states, rotary_emb):
         q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
@@ -109,37 +115,74 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         hidden_states = hidden_states + (gate_mlp * weights.norm_post_ffn.apply(ffn_out)).to(hidden_states.dtype)
         return hidden_states
 
+    def release_reference_residents(self):
+        if self.reference_resident_blocks:
+            try:
+                torch.cuda.synchronize()
+            finally:
+                self.reference_resident_blocks.clear()
+            logger.info("LingBot reference resident blocks released")
+
     def infer(self, block_weights, pre_infer_out):
         hidden_states = pre_infer_out.hidden_states
         if self.config.get("cpu_offload", False):
-            # No prefetch, quantization, fused routing changes or persistent
-            # GPU expert cache: this is a deliberately simple reference path.
+            # Keep the synchronous reference path; only explicitly selected
+            # immutable blocks survive across passes of this denoising phase.
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
             profile = self.config.get("lingbot_profile_block_staging", False)
             copy_seconds = bind_seconds = compute_seconds = 0.0
-            staged_bytes = 0
+            staged_bytes = transferred = resident_hits = 0
+            residents = self.reference_resident_blocks
+            resident_indices = self.reference_resident_indices
+            cpu_blocks = block_weights.cpu_reference_blocks
+            if resident_indices and not residents:
+                # In particular, the text encoder has already been offloaded.
+                sizes = [sum(t.numel() * t.element_size() for t in weights.values()) for weights in cpu_blocks]
+                resident_bytes = sum(sizes[i] for i in resident_indices)
+                torch.cuda.empty_cache()
+                free_bytes, _ = torch.cuda.mem_get_info(hidden_states.device)
+                # Reserve space for the largest streamed block and additional
+                # activations/workspace; this is a preflight, not an OOM guarantee.
+                streamed_bytes = max((size for i, size in enumerate(sizes) if i not in resident_indices), default=0)
+                if resident_bytes + streamed_bytes + 6 * 2**30 > free_bytes:
+                    raise RuntimeError("Insufficient free VRAM for requested LingBot resident blocks; lower lingbot_reference_resident_blocks")
+                logger.info(
+                    "LingBot reference residency: count={}, indices={}, resident_GiB={:.3f}, free_GiB={:.3f}",
+                    len(resident_indices),
+                    list(resident_indices),
+                    resident_bytes / 2**30,
+                    free_bytes / 2**30,
+                )
+
             with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-                for block_idx, cpu_weights in enumerate(block_weights.cpu_reference_blocks):
+                for block_idx, cpu_weights in enumerate(cpu_blocks):
+                    block = residents.get(block_idx)
+                    if block is None:
+                        transferred += 1
+                        if profile:
+                            torch.cuda.synchronize(hidden_states.device)
+                            staged_bytes += sum(t.numel() * t.element_size() for t in cpu_weights.values())
+                            start = perf_counter()
+                        block = LingBotVideoBlockWeights(block_idx, self.config)
+                        if profile:
+                            bind_seconds += perf_counter() - start
+                            start = perf_counter()
+                        device_weights = {name: tensor.to(hidden_states.device) for name, tensor in cpu_weights.items()}
+                        if profile:
+                            torch.cuda.synchronize(hidden_states.device)
+                            copy_seconds += perf_counter() - start
+                            start = perf_counter()
+                        block.load(device_weights)
+                        del device_weights
+                        if profile:
+                            torch.cuda.synchronize(hidden_states.device)
+                            bind_seconds += perf_counter() - start
+                        if block_idx in resident_indices:
+                            residents[block_idx] = block
+                    else:
+                        resident_hits += 1
                     if profile:
-                        # Isolate transfer time from work queued by pre-infer.
-                        torch.cuda.synchronize(hidden_states.device)
-                        staged_bytes += sum(t.numel() * t.element_size() for t in cpu_weights.values())
-                        start = perf_counter()
-                    block = LingBotVideoBlockWeights(block_idx, self.config)
-                    if profile:
-                        bind_seconds += perf_counter() - start
-                        start = perf_counter()
-                    device_weights = {name: tensor.to(hidden_states.device) for name, tensor in cpu_weights.items()}
-                    if profile:
-                        torch.cuda.synchronize(hidden_states.device)
-                        copy_seconds += perf_counter() - start
-                        start = perf_counter()
-                    block.load(device_weights)
-                    del device_weights
-                    if profile:
-                        torch.cuda.synchronize(hidden_states.device)
-                        bind_seconds += perf_counter() - start
                         start = perf_counter()
                     hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
                     # Ensure no kernel still reads the ephemeral GPU weights.
@@ -149,12 +192,16 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     del block
             if profile:
                 logger.info(
-                    "LingBot staging profile: blocks={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}",
-                    len(block_weights.cpu_reference_blocks),
+                    "LingBot staging profile: blocks={}, transferred={}, resident_hits={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}, allocated_GiB={:.3f}, process_peak_GiB={:.3f}",
+                    len(cpu_blocks),
+                    transferred,
+                    resident_hits,
                     staged_bytes / 2**30,
                     copy_seconds,
                     bind_seconds,
                     compute_seconds,
+                    torch.cuda.memory_allocated(hidden_states.device) / 2**30,
+                    torch.cuda.max_memory_allocated(hidden_states.device) / 2**30,
                 )
             return hidden_states
         for block_idx, block in enumerate(block_weights.blocks):
