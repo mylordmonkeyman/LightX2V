@@ -232,6 +232,23 @@ def host_memory_counters():
     return dict(vmstat=counters, memory_kib=memory)
 
 
+def parse_final_modulation_probe(log):
+    steps = [json.loads(line) for line in re.findall(r"LingBot final modulation probe: (.+)", log)]
+    expected_rows = {"1", "8", "16", "32", "64", "128", "256", "512", "1024"}
+    if len(steps) != 4:
+        raise RuntimeError("Expected four final modulation probes")
+    for step in steps:
+        if (step["tokens"], step["width"], step["dtype"]) != (20896, 4096, "torch.float32") or set(step["rows"]) != expected_rows:
+            raise RuntimeError("Unexpected final modulation shape or incomplete probe")
+        if not isinstance(step["uniform"], bool) or not 0 <= step["full_ms"] < float("inf"):
+            raise RuntimeError("Invalid final modulation probe result")
+        for row in step["rows"].values():
+            if not isinstance(row["exact"], bool) or not 0 <= row["ms"] < float("inf"):
+                raise RuntimeError("Invalid final modulation candidate result")
+    exact = sorted(int(row) for row in expected_rows if all(step["uniform"] and step["rows"][row]["exact"] for step in steps))
+    return dict(steps=steps, exact_rows_all_steps=exact)
+
+
 def parse_owned_checkpoint(log):
     matches = re.findall(r"LingBot owned checkpoint active: files=(\d+), rss_kib=(\d+), anon_kib=(\d+), file_kib=(\d+), swap_kib=(\d+)", log)
     if len(matches) != 1 or int(matches[0][0]) != 13:
@@ -496,7 +513,10 @@ def main():
     parser.add_argument("--raw-host-pack", action="store_true", help="Phase 25: direct physical byte copies into the existing pinned host slots")
     parser.add_argument("--numa-policy", choices=("default", "interleave"), help="Phase 26 matched child memory-policy A/B on the two-node host")
     parser.add_argument("--owned-checkpoint", action="store_true", help="Phase 27: detach same-dtype safetensors from source mappings")
+    parser.add_argument("--probe-final-modulation", action="store_true", help="Phase 29 diagnostic: compare compact final output modulation projections")
     args = parser.parse_args()
+    if args.probe_final_modulation and (args.resident != 18 or not args.owned_checkpoint):
+        parser.error("Final modulation probe requires Phase 27 at 18 residents")
     if args.owned_checkpoint and (args.resident not in {18, 20} or not args.compact_modulation or args.raw_host_pack or args.numa_policy or args.compact_probe_result):
         parser.error("Owned checkpoint requires Phase 23 for 18 or Phase 27 for 20 residents without other experimental flags")
     if args.numa_policy and (args.resident != 18 or not args.compact_modulation or args.raw_host_pack or args.compact_probe_result):
@@ -617,12 +637,16 @@ def main():
                     if args.numa_policy:
                         gate_double_host(previous, identity, gpu, control_phase="23")
                     if args.owned_checkpoint:
-                        if args.resident == 18:
+                        if args.resident == 18 and not args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="23")
                         config["lingbot_owned_checkpoint"] = True
                         identity["workload"] = fingerprint(config, request)
                         if args.resident == 20:
                             gate_compact_residency(previous, identity, gpu, owned=True)
+                        if args.probe_final_modulation:
+                            gate_double_host(previous, identity, gpu, control_phase="27")
+                            config["lingbot_probe_final_modulation"] = True
+                            identity["workload"] = fingerprint(config, request)
                     if args.raw_host_pack:
                         gate_double_host(previous, identity, gpu, control_phase="23")
                         config["lingbot_raw_host_pack"] = True
@@ -644,7 +668,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -661,7 +685,7 @@ def main():
         summary["control_driver_peak_used_mib"] = previous["driver_peak_used_mib"]
     if args.numa_policy:
         summary["numa_policy_requested"] = args.numa_policy
-    if args.profile_breakdown or args.probe_compact_modulation:
+    if args.profile_breakdown or args.probe_compact_modulation or args.probe_final_modulation:
         summary["diagnostic_timing_not_comparable"] = True
     if capture_path is not None:
         summary[f"{capture_kind}_capture_path"] = str(capture_path)
@@ -747,6 +771,8 @@ def main():
             summary["compact_modulation"] = parse_compact_modulation(completed_log)
         elif args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
+        if args.probe_final_modulation:
+            summary["final_modulation_probe"] = parse_final_modulation_probe(completed_log)
         if args.probe_compact_modulation:
             summary["compact_modulation_probe"] = parse_compact_modulation_probe(completed_log)
         if args.profile_breakdown:

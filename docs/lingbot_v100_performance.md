@@ -1520,3 +1520,33 @@ Existing capacity projection 26976 + 2400 = 29376 MiB, less than
 Measure same host telemetry, first and steady step timing, and
 exact RGB24 parity; extra residents may still provide little
 benefit since nearly all steady H2D latency is already hidden.
+
+### Phase 28 measured result — small DiT gain, retain 18 residents
+
+Archive `performance-phase28-r20-profile-20261231-051214.zip`.
+Exact anchor, 29376 MiB driver peak, 48/28/28/28 transfers.
+No process swap; 73/305 host-wide swap read/write pages.
+First step 10.281 s vs Phase 27 10.480 s; steady
+6.482/6.473/6.525 vs 6.628/6.559/6.522 s. DiT 29.902 s
+vs 30.242 s; total 63.250 s vs 60.923 s. The extra 2.34 GiB
+VRAM is not worthwhile for a 1.1% DiT reduction. Model loading
+difference can be run-to-run variability. Keep Phase 27.
+
+## Phase 29 — compact final-output modulation shape probe
+
+Post-infer still projects the duplicated FP32 timestep input
+across all 20896 tokens into a 4096-wide final modulation.
+Probe whether full projected rows are equal and whether the first
+row of smaller 1/8/16/32/64/128/256/512/1024-row projections is
+exactly equal to the original first row at each actual timestep.
+Record CUDA event intervals for full and compact SiLU/projection;
+these diagnostic timings include launch gaps and are not formal
+speed measurements. Keep the original full projection and all
+subsequent arithmetic unchanged. Require accepted Phase 27
+control at 18 residents and the decoded anchor. Mark entire
+diagnostic runtime non-comparable. A subsequent pilot can use
+the smallest matching shape and stop retaining the ~163 MiB
+expanded FP32 timestep input across DiT, and avoid allocating
+the ~326 MiB full final modulation. Do not assume that the
+128-row shape selected for the different pre-infer projection
+will also match the post-infer weights. No new memory limits.

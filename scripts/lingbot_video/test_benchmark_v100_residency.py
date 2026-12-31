@@ -203,6 +203,20 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_final_modulation_probe(self):
+        rows = {str(n): dict(exact=n >= 128, ms=0.1) for n in (1, 8, 16, 32, 64, 128, 256, 512, 1024)}
+        step = dict(tokens=20896, width=4096, dtype="torch.float32", uniform=True, full_ms=15.0, rows=rows)
+
+        def log(steps):
+            return "\n".join("LingBot final modulation probe: " + json.dumps(s) for s in steps)
+
+        self.assertEqual(bench.parse_final_modulation_probe(log([step] * 4))["exact_rows_all_steps"], [128, 256, 512, 1024])
+        self.assertEqual(bench.parse_final_modulation_probe(log([step] * 3 + [dict(step, uniform=False)]))["exact_rows_all_steps"], [])
+        with self.assertRaises(RuntimeError):
+            bench.parse_final_modulation_probe(log([step] * 3))
+        with self.assertRaises(RuntimeError):
+            bench.parse_final_modulation_probe(log([dict(step, rows={})] * 4))
+
     def test_owned_checkpoint_marker(self):
         log = "LingBot owned checkpoint active: files=13, rss_kib=60000, anon_kib=55000, file_kib=5000, swap_kib=0"
         self.assertEqual(bench.parse_owned_checkpoint(log)["anon_kib"], 55000)
