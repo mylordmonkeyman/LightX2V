@@ -1105,6 +1105,7 @@ class TorchExpertBulkFusedMoE(TorchExpertLoopFusedMoE):
         permuted_input: torch.Tensor,
         permuted_experts: torch.Tensor | None,
         counts: torch.Tensor,
+        expert_activation=None,
     ) -> torch.Tensor:
         fc1_weights = self.fc1_weights
         fc2_weights = self.fc2_weights
@@ -1128,7 +1129,7 @@ class TorchExpertBulkFusedMoE(TorchExpertLoopFusedMoE):
             start = end
 
         # Same FP16 SiLU and multiply, with a single full-route launch each.
-        projected = self._activate(projected, gate)
+        projected = self._activate(projected, gate) if expert_activation is None else expert_activation(projected, gate)
         del gate
         for idx, start, end in spans:
             torch.mm(projected[start:end], fc2_weights[idx].t(), out=output[start:end])

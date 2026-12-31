@@ -79,6 +79,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.qkv_captured = False
         self.moe_capture_path = config.get("lingbot_moe_capture_path")
         self.moe_captured = False
+        self.fused_qkv = config.get("lingbot_v100_fused_qkv", False)
+        self.fused_qkv_calls = 0
+        self.graph_attention = config.get("lingbot_v100_graph_attention", False)
+        self.attention_graph = None
+        self.graph_attention_calls = 0
+        if self.fused_qkv and (not config.get("lingbot_video_reference_offload", False) or self.qkv_capture_path):
+            raise ValueError("Fused QKV requires merged reference weights without capture")
         self.native_moe_combine = None
         self.native_moe_combine_calls = 0
         if config.get("lingbot_v100_native_moe_combine", False):
@@ -86,14 +93,14 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 self.compute_dtype != torch.float16
                 or self.hidden_size != 2048
                 or self.top_k != 8
-                or config.get("moe_backend") != "torch_expert_loop"
+                or config.get("moe_backend") not in {"torch_expert_loop", "torch_expert_bulk"}
                 or not config.get("cpu_offload", False)
                 or not config.get("lingbot_video_reference_offload", False)
                 or not torch.cuda.is_available()
                 or torch.cuda.get_device_capability() != (7, 0)
                 or self.moe_capture_path
             ):
-                raise ValueError("Native LingBot combine requires eager SM70 FP16 reference expert-loop inference with hidden=2048, top-k=8")
+                raise ValueError("Native LingBot combine requires eager SM70 FP16 reference expert-loop or bulk inference with hidden=2048, top-k=8")
             from lightx2v.models.networks.lingbot_video.infer.v100_moe_combine import NativeCombine
 
             self.native_moe_combine = NativeCombine()
@@ -153,6 +160,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
+        if self.graph_attention and self.attention_layout != "external":
+            raise ValueError("Attention graph requires vendored 1CatRT")
         if self.probe_attention and self.attention_layout != "native":
             raise ValueError("LingBot attention probe requires the native reference layout")
         if self.attention_layout not in {"native", "head_major", "chunk4096", "chunk8192", "external"}:
@@ -235,7 +244,15 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             raise ValueError("External LingBot attention requires a Volta SM70 CUDA device")
         if q.ndim != 3 or q.shape[-1] != 128 or any(t.shape != q.shape or t.dtype != torch.float16 or t.device != q.device for t in (q, k, v)):
             raise ValueError("External LingBot attention requires equal FP16 Q/K/V [S,H,128] on one device")
-        result = self.external_attention(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False)
+        if self.graph_attention:
+            if self.attention_graph is None:
+                from lightx2v.models.networks.lingbot_video.infer.onecat_adapter import AttentionGraph
+
+                self.attention_graph = AttentionGraph(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
+            result = self.attention_graph(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
+            self.graph_attention_calls += 1
+        else:
+            result = self.external_attention(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False)
         if not isinstance(result, torch.Tensor) or result.shape != (1, *q.shape) or result.dtype != q.dtype or result.device != q.device:
             raise ValueError("External LingBot attention returned an invalid BSHD tensor")
         return result.reshape(q.shape[0], -1)
@@ -261,9 +278,17 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.breakdown_events.clear()
 
     def _attention(self, weights, hidden_states, rotary_emb):
-        q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
-        k = weights.attn.to_k.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
-        v = weights.attn.to_v.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
+        if self.fused_qkv:
+            q, k, v = weights.attn.to_qkv.apply(hidden_states).split(self.hidden_size, dim=-1)
+            # The accepted native Q/K kernels require contiguous operands;
+            # 1CatRT can consume a strided V via its existing BHSD conversion.
+            q, k = q.contiguous(), k.contiguous()
+            q, k, v = (t.unflatten(-1, (self.num_heads, self.head_dim)) for t in (q, k, v))
+            self.fused_qkv_calls += 1
+        else:
+            q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
+            k = weights.attn.to_k.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
+            v = weights.attn.to_v.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         if self.qkv_capture_path and not self.qkv_captured:
             from lightx2v.models.networks.lingbot_video.infer.qkv_capture import capture_qkv
 
@@ -467,6 +492,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         return hidden_states
 
     def release_reference_residents(self):
+        if self.attention_graph is not None:
+            torch.cuda.synchronize()
+            self.attention_graph = None
         if self.reference_resident_blocks or self.reference_packed_storage is not None:
             try:
                 torch.cuda.synchronize()
@@ -615,6 +643,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     logger.info("LingBot native SM70 Q/K variance cumulative calls: {}", self.native_qk_norm.variance.calls)
                 if self.native_qk_norm.rope_call is not None:
                     logger.info("LingBot native SM70 Q/K RoPE cumulative calls: {}, mode={}", self.native_qk_norm.rope_calls, self.native_qk_norm.rope_mode)
+            if self.fused_qkv:
+                logger.info("LingBot fused QKV cumulative calls: {}", self.fused_qkv_calls)
+            if self.graph_attention:
+                logger.info("LingBot attention graph cumulative calls: {}", self.graph_attention_calls)
             if self.skip_attention_metadata:
                 logger.info("LingBot skipped attention metadata cumulative calls: {}", self.skipped_attention_metadata_calls)
             if self.native_rms_modulation is not None:

@@ -43,3 +43,43 @@ def attention(q, k, v, softmax_scale=None, causal=False):
     if rc:
         raise RuntimeError(f"1CatRT CUDA error: {rc}")
     return out
+
+
+class AttentionGraph:
+    """Phase 9 kernel-only graph replay with persistent BHSD input buffers."""
+
+    def __init__(self, q, k, v):
+        self.shape = q.shape
+        self.inputs = tuple(t.transpose(1, 2).contiguous() for t in (q, k, v))
+        self.output = torch.empty_like(q)
+        self.graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream(device=q.device)
+        stream.wait_stream(torch.cuda.current_stream(q.device))
+        with torch.cuda.stream(stream):
+            self._launch()
+        stream.synchronize()
+        with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
+            self._launch()
+
+    def _launch(self):
+        b, s, h, d = self.shape
+        rc = _fn(
+            *(t.data_ptr() for t in self.inputs),
+            self.output.data_ptr(),
+            b,
+            s,
+            h,
+            d,
+            self.output.device.index,
+            torch.cuda.current_stream(self.output.device).cuda_stream,
+        )
+        if rc:
+            raise RuntimeError(f"1CatRT graph CUDA error: {rc}")
+
+    def __call__(self, q, k, v):
+        if any(t.shape != self.shape or t.device != self.output.device or t.dtype != self.output.dtype for t in (q, k, v)):
+            raise ValueError("1CatRT graph geometry changed")
+        for buffer, value in zip(self.inputs, (q, k, v)):
+            buffer.copy_(value.transpose(1, 2))
+        self.graph.replay()
+        return self.output

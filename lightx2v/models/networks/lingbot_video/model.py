@@ -178,6 +178,20 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
                 non_block[name] = tensor.to(AI_DEVICE)
         if not all(blocks):
             raise ValueError("Missing transformer blocks in reference checkpoint")
+        if self.config.get("lingbot_v100_fused_qkv", False):
+            # Checkpoint weights are [out,in]; MMWeight.load transposes them.
+            # Pack after merged LoRA, before staging; keep no second GPU copy.
+            for index, block in enumerate(blocks):
+                prefix = f"blocks.{index}.attn."
+                for suffix in ("weight", "bias"):
+                    keys = [prefix + name + "." + suffix for name in ("to_q", "to_k", "to_v")]
+                    if suffix == "bias" and not any(key in block for key in keys):
+                        continue
+                    tensors = [block.pop(key) for key in keys]
+                    if any(t.shape != tensors[0].shape or t.dtype != tensors[0].dtype for t in tensors):
+                        raise ValueError("Mismatched QKV checkpoint geometry")
+                    block[prefix + "to_qkv." + suffix] = torch.cat(tensors, dim=0)
+            logger.info("LingBot fused QKV CPU prepack active: {} blocks", len(blocks))
         self.pre_weight.load(non_block)
         self.post_weight.load(non_block)
         self.transformer_weights.cpu_reference_blocks = blocks

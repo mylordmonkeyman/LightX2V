@@ -40,7 +40,7 @@ class LingBotVideoAttentionWeights(WeightModule):
         if mm_type != "Default":
             raise NotImplementedError("LingBot-Video currently supports original BF16 transformer weights only.")
         qkv_bias = config.get("qkv_bias", False)
-        for name in ("to_q", "to_k", "to_v"):
+        for name in ("to_qkv",) if config.get("lingbot_v100_fused_qkv", False) else ("to_q", "to_k", "to_v"):
             self.add_module(
                 name,
                 MM_WEIGHT_REGISTER[mm_type](

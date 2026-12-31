@@ -1629,3 +1629,70 @@ and checks FP32 square and variance parity, plus epilogue
 parity at 1/17/20896 tokens. Require all 768 square calls,
 768 RMS epilogue calls, full decoded anchor and identical
 Phase 31 control identity. No additional VRAM limits.
+
+## Phase 44 — matched long-video reconsideration sweep
+
+Supersedes the proposed single short-video diagnostic; the old
+diagnostic flag is retained for separately labelled troubleshooting,
+not for these timing comparisons. Use the accepted Phase 43
+result's config and request as provenance (original decoded hash,
+commit, GPU UUID, native library hashes and 18 residents).
+Generate three new independent 832x480, 97-frame, 24 fps,
+four-step 0.5-strength LoRA control videos, then compare variants
+one flag at a time against the appropriate new control. The
+97 frames are 96 intervals, double the previous 48; 98 is not
+valid for the model's 4n+1 frame constraint. Keep the original
+seed for each of three distinct prompts (market, fox, sailboat),
+including four-second timing in the structured captions. Rotate
+candidate order after each prompt's control. Each configuration
+runs once per prompt, 24 inference attempts in total.
+
+| Configuration | Previously inconclusive phase | Change from Phase 43 |
+| --- | --- | --- |
+| Phase 43 | 43 | none |
+| Bulk split SwiGLU | 4 | full-route activation using the accepted native LUT, one launch per block |
+| Kernel-only attention graph | 9 | persistent BHSD buffers and kernel capture/replay; copies and capture overhead included |
+| Fused QKV | 16B | prepack merged CPU weights as one column-major GEMM; native Q/K need contiguous copies, V remains a view |
+| NUMA interleave | 26B | child memory policy interleave 0,1 |
+| Twenty residents | 24/28 | 20 instead of 18 residents |
+| Skip attention metadata | 33 | omit unused per-block CUDA sequence metadata |
+| Full Q/K RMS/RoPE | 37 | full Q/K launch with the accepted independent full RMS modulation |
+
+Phase 16B's fully contiguous three-output replay was clearly
+slower; do not test it as a separate candidate. The view pilot
+necessarily pays for Q/K copies on the current native path;
+the end-to-end timings include this cost and CPU prepacking.
+Do not retest grouped GEMM, global checkpoint-thread changes,
+compact final output modulation, raw host pack, FP32
+channels-last VAE, or slower attention backends: known numerical
+or performance disadvantages. Other accepted improvements
+remain enabled. No automatic default changes.
+
+Compare exact decoded RGB24 hash to the same prompt's new
+Phase 43 control; keep mismatching videos and individual timing
+records but disqualify the candidate from adoption. Require
+complete 192-block coverage, four denoising steps and correct
+97-frame metadata. Record total, DiT, VAE, attention and FFN
+timing, peak GPU use, VM counters, and per-prompt speed ratios.
+Report median paired speedup and all three exact-match outcomes;
+a candidate with any failed/missing run cannot qualify. Keep
+the existing GPU supervision and capacity preflight; no new
+minimum free-memory cutoff. Candidate-specific failures do not
+prevent attempting the other workloads if the device is idle;
+a failed control or GPU safety/interference condition stops
+and archives partial results. If 18 residents cannot complete
+the longer control, a separately labelled 16-resident sweep is
+available, not equivalent to the current 18-resident version.
+
+Run with the same Python environment and locally built libraries:
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_long_sweep.py \
+  --control reference-results/performance-phase43-r18-profile-20261231-233656
+```
+
+No GPU execution in the development workspace. Verify actual
+long-sequence memory, graph support and parity on physical V100.

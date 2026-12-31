@@ -617,11 +617,11 @@ def parse_vae_cache_boundary(log):
     )
 
 
-def inspect_video(path):
+def inspect_video(path, frames=49):
     metadata = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,avg_frame_rate,pix_fmt,codec_name", "-of", "json", str(path)))[
         "streams"
     ][0]
-    expected = dict(width=832, height=480, nb_frames="49", avg_frame_rate="24/1", pix_fmt="yuv420p", codec_name="h264")
+    expected = dict(width=832, height=480, nb_frames=str(frames), avg_frame_rate="24/1", pix_fmt="yuv420p", codec_name="h264")
     if metadata != expected:
         raise RuntimeError(f"Unexpected video metadata: {metadata}")
     digest = command("ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "hash", "-hash", "sha256", "-")
