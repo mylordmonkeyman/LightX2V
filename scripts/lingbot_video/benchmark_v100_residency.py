@@ -208,6 +208,13 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         raise RuntimeError("Control run used another GPU")
 
 
+def parse_raw_host_pack(log, count):
+    rows = [tuple(map(int, row)) for row in re.findall(r"LingBot raw host pack profile: calls=(\d+), minor_faults=(\d+), major_faults=(\d+)", log)]
+    if [row[0] for row in rows] != [48] + [48 - count] * 3:
+        raise RuntimeError("Raw host pack must cover every transferred block")
+    return [dict(calls=calls, minor_faults=minor, major_faults=major) for calls, minor, major in rows]
+
+
 def gate_compact_residency(previous, control_identity, sample):
     gate_double_host(previous, control_identity, sample, control_phase="23")
     if previous.get("compact_modulation") != dict(rows=128, tokens=20896, width=12288, storage_bytes=49152, steps=4):
@@ -438,10 +445,13 @@ def main():
     parser.add_argument("--probe-compact-modulation", action="store_true", help="Phase 22 diagnostic: compare smaller projection shapes and release expanded storage")
     parser.add_argument("--compact-modulation", action="store_true", help="Phase 23: use the verified 128-row projection")
     parser.add_argument("--compact-probe-result", type=Path, help="Accepted Phase 22 diagnostic summary.json")
+    parser.add_argument("--raw-host-pack", action="store_true", help="Phase 25: direct physical byte copies into the existing pinned host slots")
     args = parser.parse_args()
+    if args.raw_host_pack and (args.resident != 18 or not args.compact_modulation or args.compact_probe_result):
+        parser.error("Raw host pack requires accepted Phase 23 at 18 residents")
     if args.resident == 20 and not args.compact_modulation:
         parser.error("20 residents require the validated Phase 23 compact modulation configuration")
-    if args.compact_modulation and (not args.broadcast_modulation or args.probe_compact_modulation or (args.resident == 18 and not args.compact_probe_result)):
+    if args.compact_modulation and (not args.broadcast_modulation or args.probe_compact_modulation or (args.resident == 18 and not args.raw_host_pack and not args.compact_probe_result)):
         parser.error("Compact modulation requires broadcast, Phase 22 evidence for 18 residents, and no probe")
     if args.compact_probe_result and (not args.compact_modulation or args.resident != 18):
         parser.error("Compact probe result is only required for Phase 23")
@@ -536,10 +546,10 @@ def main():
                 config["lingbot_profile_breakdown" if args.profile_breakdown else "lingbot_broadcast_modulation"] = True
                 identity["workload"] = fingerprint(config, request)
                 if args.probe_compact_modulation or args.compact_modulation:
-                    if args.resident != 20:
+                    if args.resident != 20 and not args.raw_host_pack:
                         gate_double_host(previous, identity, gpu, control_phase="21")
                     if args.compact_modulation:
-                        if args.resident != 20:
+                        if args.resident != 20 and not args.raw_host_pack:
                             probe_identity = dict(identity, workload=fingerprint(dict(config, lingbot_probe_compact_modulation=True), request))
                             gate_compact_probe(json.loads(args.compact_probe_result.read_text()), probe_identity, gpu)
                         config["lingbot_compact_modulation"] = True
@@ -548,6 +558,10 @@ def main():
                     identity["workload"] = fingerprint(config, request)
                     if args.resident == 20:
                         gate_compact_residency(previous, identity, gpu)
+                    if args.raw_host_pack:
+                        gate_double_host(previous, identity, gpu, control_phase="23")
+                        config["lingbot_raw_host_pack"] = True
+                        identity["workload"] = fingerprint(config, request)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
         if args.text_one_way:
@@ -565,7 +579,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -640,6 +654,8 @@ def main():
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
         summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
+        if args.raw_host_pack:
+            summary["raw_host_pack"] = parse_raw_host_pack(completed_log, args.resident)
         if args.compact_modulation:
             summary["compact_modulation"] = parse_compact_modulation(completed_log)
         elif args.broadcast_modulation:

@@ -50,6 +50,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.reference_double_host = config.get("lingbot_reference_double_host", False)
         if self.reference_double_host and (not self.reference_packed or not self.reference_threaded_prefetch):
             raise ValueError("Double host staging requires packed threaded prefetch")
+        self.raw_host_pack = config.get("lingbot_raw_host_pack", False)
+        if self.raw_host_pack and not self.reference_double_host:
+            raise ValueError("Raw host pack pilot requires double host staging")
         self.reference_packed_storage = None
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
@@ -138,7 +141,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
         self.attention_layout = "chunk4096"
         try:
-            adapter = getattr(import_module(ONECAT_ADAPTER_MODULE), "attention")
+            adapter = import_module(ONECAT_ADAPTER_MODULE).attention
             if not callable(adapter):
                 raise TypeError("1CatRT attention adapter is not callable")
         except (ImportError, OSError, AttributeError, TypeError) as exc:
@@ -406,7 +409,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 )
 
             if self.reference_packed and self.reference_packed_storage is None:
-                self.reference_packed_storage = PackedReferenceStorage(layouts, resident_indices, hidden_states.device, host_slots=2 if self.reference_double_host else 1)
+                self.reference_packed_storage = PackedReferenceStorage(layouts, resident_indices, hidden_states.device, host_slots=2 if self.reference_double_host else 1, raw_copy=self.raw_host_pack)
                 if self.reference_double_host:
                     logger.info("LingBot packed reference staging: two pinned blocks, two reusable device slots")
                 else:

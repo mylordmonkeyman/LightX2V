@@ -1,5 +1,7 @@
 """Bounded packed staging for LingBot's immutable raw checkpoint dictionaries."""
 
+import ctypes
+
 import torch
 
 from lightx2v.common.offload.block_layout import ALIGNMENT_BYTES, BlockBuffer, BlockLayout
@@ -42,10 +44,11 @@ class PackedReferenceStorage:
     A pass owns the stream/event metadata; exit synchronizes before reuse.
     """
 
-    def __init__(self, layouts, resident_indices, device, host_slots=1):
+    def __init__(self, layouts, resident_indices, device, host_slots=1, raw_copy=False):
         self.layouts = layouts
         self.resident_indices = frozenset(resident_indices)
         self.device = device
+        self.raw_copy = raw_copy
         if host_slots not in (1, 2):
             raise ValueError("Packed staging supports one or two pinned host slots")
         self.hosts = [allocate_bytes(max(layout.nbytes for layout in self.layouts), "cpu", pinned=True) for _ in range(host_slots)]
@@ -59,6 +62,17 @@ class PackedReferenceStorage:
     def pack(self, index, weights, host_slot=0):
         layout = self.layouts[index]
         host = self.hosts[host_slot]
-        for name, view in packed_views(layout, host, weights).items():
-            view.copy_(weights[name])
+        if self.raw_copy:
+            # packed_layout already verified dense, nonoverlapping physical
+            # spans. Preserve their exact bytes (including dense transposes).
+            # The prefetch owner waits for the prior slot DMA before packing.
+            base = host.data_ptr()
+            for spec in layout.tensors:
+                source = weights[spec.name]
+                if source.device.type != "cpu" or source.dtype != spec.dtype or source.numel() * source.element_size() != spec.nbytes or source.is_neg() or source.is_conj():
+                    raise ValueError(f"Unsupported raw packed source: {spec.name}")
+                ctypes.memmove(base + spec.offset, source.data_ptr(), spec.nbytes)
+        else:
+            for name, view in packed_views(layout, host, weights).items():
+                view.copy_(weights[name])
         return host.narrow(0, 0, layout.nbytes)

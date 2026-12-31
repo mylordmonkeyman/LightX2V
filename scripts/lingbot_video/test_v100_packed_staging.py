@@ -6,13 +6,13 @@ from lightx2v.models.networks.lingbot_video.infer.reference_packed import Packed
 from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
 
 
-def run_test(host_slots):
+def run_test(host_slots, raw_copy=False):
     if torch.cuda.get_device_capability(0) != (7, 0):
         raise RuntimeError("Expected SM70 GPU")
     blocks = [
         {
             f"blocks.{i}.w": torch.arange(96, dtype=torch.float16).reshape(8, 12).t() + i,
-            f"blocks.{i}.router": torch.arange(17, dtype=torch.float32) + i * 100,
+            f"blocks.{i}.router": (torch.arange(34, dtype=torch.float32) + i * 100)[3:20],
         }
         for i in range(7)
     ]
@@ -26,7 +26,7 @@ def run_test(host_slots):
         raise AssertionError("Overlapping layout accepted")
     layouts = tuple(packed_layout(block) for block in blocks)
     device = torch.device("cuda:0")
-    packed = PackedReferenceStorage(layouts, resident_indices, device, host_slots=host_slots)
+    packed = PackedReferenceStorage(layouts, resident_indices, device, host_slots=host_slots, raw_copy=raw_copy)
     assert len(packed.hosts) == host_slots and all(host.is_pinned() for host in packed.hosts)
     assert len({host.data_ptr() for host in packed.hosts}) == host_slots
     residents = {}
@@ -72,12 +72,13 @@ def run_test(host_slots):
             assert all(torch.equal(t.cpu(), block[name]) for name, t in weights.items())
             prefetch.compute_stream.synchronize()
             prefetch.finish(i)
-    print(f"Packed staging SM70 smoke test passed: host_slots={host_slots}")
+    print(f"Packed staging SM70 smoke test passed: host_slots={host_slots}, raw_copy={raw_copy}")
 
 
 def main():
     for slots in (1, 2):
         run_test(slots)
+    run_test(2, raw_copy=True)
 
 
 if __name__ == "__main__":

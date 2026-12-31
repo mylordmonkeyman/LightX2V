@@ -1398,3 +1398,32 @@ free. Other configurations retain the old estimate. No runtime
 free-memory cutoff; actual PyTorch OOM and existing supervision
 remain authoritative. The extra residents may have limited speed
 benefit since most transfer was hidden. Require decoded parity.
+
+### Phase 24 measured result — correct, no speed benefit
+
+Archive `performance-phase24-r20-profile-20261231-035402.zip`.
+Exact anchor and 29376 MiB peak driver usage (+2400 MiB).
+Transfers 48/28/28/28. First step 19.793 s vs Phase 23
+12.718 s; later 6.462/6.500/6.477 s vs 6.543/6.498/6.477.
+First host packing 12.609 s vs 5.626 s and FFN stream interval
+7.953 s vs roughly 2.14 s steady. Host stalls are plausible,
+but the event timing includes launch gaps and does not establish
+kernel slowdown or paging. Retain 18 residents for next pilot.
+
+## Phase 25 — direct raw host packing
+
+The existing reference packed layout validates dense nonoverlapping
+physical spans, including transposed matrices. For the opt-in
+double-host path copy physical bytes directly into the aligned
+pinned buffer offsets with ctypes.memmove, rather than dispatching
+individual PyTorch CPU copy operations. Check CPU/dtype/span and
+reject lazy conjugate/negative views. Preserve immutable source
+dictionaries, initialized padding, both stream/slot ownership
+contracts, and all GPU math. No new allocators or memory limits.
+Collect thread-local minor/major faults during packing per pass
+(not whole-process paging evidence). Test 18 residents against
+accepted Phase 23. Extend the real SM70 staging smoke test to
+exercise direct copies including dense transpose and nonzero
+storage offsets, repeated passes and exception recovery. Require
+all 138 transfers and the decoded anchor. Performance uncertain:
+single-thread memcpy may lose to parallel PyTorch copies.

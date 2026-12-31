@@ -33,6 +33,7 @@ class ReferenceBlockPrefetch:
         self.host_events = {}
         self.host_reuse_wait_seconds = 0.0
         self.speculative_packs = 0
+        self.raw_pack_calls = self.raw_pack_minor_faults = self.raw_pack_major_faults = 0
         if packed is not None:
             self.copy_stream.wait_stream(self.compute_stream)
         self.pending = None
@@ -131,7 +132,17 @@ class ReferenceBlockPrefetch:
             self.host_events[host_slot].synchronize()
             self.host_reuse_wait_seconds += perf_counter() - start
         start = perf_counter()
-        host = self.packed.pack(index, self.cpu_blocks[index], host_slot)
+        if self.packed.raw_copy and self.profile:
+            import resource
+
+            before = resource.getrusage(resource.RUSAGE_THREAD)
+            host = self.packed.pack(index, self.cpu_blocks[index], host_slot)
+            after = resource.getrusage(resource.RUSAGE_THREAD)
+            self.raw_pack_calls += 1
+            self.raw_pack_minor_faults += after.ru_minflt - before.ru_minflt
+            self.raw_pack_major_faults += after.ru_majflt - before.ru_majflt
+        else:
+            host = self.packed.pack(index, self.cpu_blocks[index], host_slot)
         self.host_seconds += perf_counter() - start
         return host
 
@@ -226,6 +237,8 @@ class ReferenceBlockPrefetch:
             logger.info("LingBot packed staging profile: copied_GiB={:.3f}, reusable_slots_GiB={:.3f}", self.packed_bytes / 2**30, sum(t.numel() for t in self.packed.slots) / 2**30)
         if self.double_host and self.profile and exc_type is None:
             logger.info("LingBot double host profile: speculative_packs={}, host_reuse_wait_s={:.3f}", self.speculative_packs, self.host_reuse_wait_seconds)
+        if self.double_host and self.packed.raw_copy and self.profile and exc_type is None:
+            logger.info("LingBot raw host pack profile: calls={}, minor_faults={}, major_faults={}", self.raw_pack_calls, self.raw_pack_minor_faults, self.raw_pack_major_faults)
         self.pending = None
         self.prepared = None
         self.host.clear()

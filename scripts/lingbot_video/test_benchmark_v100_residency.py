@@ -202,6 +202,15 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_raw_host_pack_profile(self):
+        first = "LingBot raw host pack profile: calls=48, minor_faults=123, major_faults=45\n"
+        later = "LingBot raw host pack profile: calls=30, minor_faults=7, major_faults=0\n"
+        log = first + later * 3
+        self.assertEqual(bench.parse_raw_host_pack(log, 18)[0], dict(calls=48, minor_faults=123, major_faults=45))
+        for bad in (first + later * 2, log.replace("calls=30", "calls=29")):
+            with self.assertRaises(RuntimeError):
+                bench.parse_raw_host_pack(bad, 18)
+
     def test_compact_residency_gate(self):
         identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="binary")
         gpu = {"uuid": "GPU-test", "total": 32768}
