@@ -108,6 +108,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             from lightx2v.models.networks.lingbot_video.infer.v100_moe_dispatch import NativeMoEDispatch
 
             self.native_moe_dispatch = NativeMoEDispatch()
+        self.native_router_groups = None
+        if config.get("lingbot_v100_native_router_groups", False):
+            if self.native_moe_dispatch is None or self.n_group != 4 or self.topk_group != 2 or self.score_func != "sigmoid":
+                raise ValueError("Native router groups requires Phase 40 with sigmoid, four groups, and two selected groups")
+            from lightx2v.models.networks.lingbot_video.infer.v100_router_groups import NativeRouterGroups
+
+            self.native_router_groups = NativeRouterGroups()
         self.native_modulation = None
         if config.get("lingbot_v100_native_modulation", False):
             if not self.compact_modulation or self.native_moe_combine is None:
@@ -323,11 +330,14 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             scores = F.softmax(logits, dim=-1)
         else:
             scores = logits.sigmoid()
-        scores_for_choice = scores + weights.router.e_score_correction_bias.tensor.unsqueeze(0)
-        if self.n_group is not None and int(self.n_group) > 1:
-            top_indices = self._group_limited_topk(scores_for_choice)
+        if self.native_router_groups is not None:
+            top_indices = self.native_router_groups(scores, weights.router.e_score_correction_bias.tensor)
         else:
-            top_indices = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
+            scores_for_choice = scores + weights.router.e_score_correction_bias.tensor.unsqueeze(0)
+            if self.n_group is not None and int(self.n_group) > 1:
+                top_indices = self._group_limited_topk(scores_for_choice)
+            else:
+                top_indices = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
         top_scores = scores.gather(1, top_indices)
         if self.top_k > 1 and self.norm_topk_prob:
             top_scores = top_scores / (top_scores.sum(dim=-1, keepdim=True) + 1e-20)
@@ -593,6 +603,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 logger.info("LingBot native SM70 expert activation cumulative calls: {}", self.native_moe_activation.calls)
             if self.native_moe_dispatch is not None:
                 logger.info("LingBot native SM70 expert dispatch cumulative calls: {}", self.native_moe_dispatch.calls)
+            if self.native_router_groups is not None:
+                logger.info("LingBot native SM70 router groups cumulative calls: {}", self.native_router_groups.calls)
             if self.profile_components:
                 logger.info(
                     "LingBot component profile: tokens={}, blocks={}, attention_s={:.3f}, ffn_s={:.3f}",
