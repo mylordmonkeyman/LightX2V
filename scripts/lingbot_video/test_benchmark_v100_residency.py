@@ -203,6 +203,13 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_native_square_coverage(self):
+        log = "\n".join(f"LingBot native SM70 RMS square cumulative calls: {n}" for n in (192, 384, 576, 768))
+        self.assertEqual(bench.parse_native_square(log), [192, 384, 576, 768])
+        for bad in (log.replace("768", "767"), log.splitlines()[0], log + "\n" + log):
+            with self.assertRaises(RuntimeError):
+                bench.parse_native_square(bad)
+
     def test_native_modulation_coverage(self):
         log = "\n".join(f"LingBot native SM70 modulation cumulative calls: {n}" for n in (192, 384, 576, 768))
         self.assertEqual(bench.parse_native_modulation(log), [192, 384, 576, 768])

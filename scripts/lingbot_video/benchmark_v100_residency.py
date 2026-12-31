@@ -193,6 +193,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "23": "136d90a277ef317dcfcdf751c868d3820667a73e",
         "27": "11f2707605bc86e011c73d8639e76e987c922a6e",
         "30": "f8430ac5df4d906e01eaeade16e7e9844f28631f",
+        "31": "bc9e741d4b5b12f4f47a545d029de3d66752a080",
     }[control_phase]
     if (
         not previous
@@ -231,6 +232,13 @@ def host_memory_counters():
         if key in {"MemAvailable", "SwapTotal", "SwapFree"}:
             memory[key] = int(value.split()[0])
     return dict(vmstat=counters, memory_kib=memory)
+
+
+def parse_native_square(log):
+    calls = [int(n) for n in re.findall(r"LingBot native SM70 RMS square cumulative calls: (\d+)", log)]
+    if calls != [192, 384, 576, 768]:
+        raise RuntimeError("Expected native RMS square for every modulation epilogue")
+    return calls
 
 
 def parse_native_modulation(log, rms=False):
@@ -525,7 +533,10 @@ def main():
     parser.add_argument("--probe-final-modulation", action="store_true", help="Phase 29 diagnostic: compare compact final output modulation projections")
     parser.add_argument("--native-modulation", action="store_true", help="Phase 30: fuse affine and gated residual epilogues on SM70")
     parser.add_argument("--native-rms-modulation", action="store_true", help="Phase 31: fuse FP32 RMS normalization epilogue with modulation")
+    parser.add_argument("--native-rms-square", action="store_true", help="Phase 32: fuse half-to-float conversion and FP32 square")
     args = parser.parse_args()
+    if args.native_rms_square and not args.native_rms_modulation:
+        parser.error("Native RMS square requires the Phase 31 native RMS modulation flag")
     if args.native_rms_modulation and not args.native_modulation:
         parser.error("Native RMS modulation requires the Phase 30 native modulation flag")
     if args.native_modulation and (args.resident != 18 or not args.owned_checkpoint or args.probe_final_modulation):
@@ -668,15 +679,34 @@ def main():
                             identity["workload"] = fingerprint(config, request)
                             identity["native_modulation_library_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
                             if args.native_rms_modulation:
-                                gate_double_host(previous, identity, gpu, control_phase="30")
-                                if previous.get("native_modulation_library_sha256") != identity["native_modulation_library_sha256"] or previous.get("native_modulation_calls") != [192, 384, 576, 768]:
-                                    raise RuntimeError("Phase 30 native modulation identity or coverage mismatch")
+                                if not args.native_rms_square:
+                                    gate_double_host(previous, identity, gpu, control_phase="30")
+                                    if previous.get("native_modulation_library_sha256") != identity["native_modulation_library_sha256"] or previous.get("native_modulation_calls") != [
+                                        192,
+                                        384,
+                                        576,
+                                        768,
+                                    ]:
+                                        raise RuntimeError("Phase 30 native modulation identity or coverage mismatch")
                                 rms_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_rms_modulation.so"
                                 if not rms_library.is_file():
                                     raise RuntimeError("Build the native SM70 RMS modulation library before running")
                                 config["lingbot_v100_native_rms_modulation"] = True
                                 identity["workload"] = fingerprint(config, request)
                                 identity["native_rms_modulation_library_sha256"] = hashlib.sha256(rms_library.read_bytes()).hexdigest()
+                                if args.native_rms_square:
+                                    gate_double_host(previous, identity, gpu, control_phase="31")
+                                    for key in ("native_modulation_library_sha256", "native_rms_modulation_library_sha256"):
+                                        if previous.get(key) != identity[key]:
+                                            raise RuntimeError(f"Phase 31 binary identity mismatch: {key}")
+                                    if previous.get("native_rms_modulation_calls") != [192, 384, 576, 768]:
+                                        raise RuntimeError("Phase 31 RMS modulation coverage mismatch")
+                                    square_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_rms_square.so"
+                                    if not square_library.is_file():
+                                        raise RuntimeError("Build the native SM70 RMS square library before running")
+                                    config["lingbot_v100_native_rms_square"] = True
+                                    identity["workload"] = fingerprint(config, request)
+                                    identity["native_rms_square_library_sha256"] = hashlib.sha256(square_library.read_bytes()).hexdigest()
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -702,7 +732,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -805,6 +835,8 @@ def main():
             summary["compact_modulation"] = parse_compact_modulation(completed_log)
         elif args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
+        if args.native_rms_square:
+            summary["native_rms_square_calls"] = parse_native_square(completed_log)
         if args.native_rms_modulation:
             summary["native_rms_modulation_calls"] = parse_native_modulation(completed_log, rms=True)
         elif args.native_modulation:

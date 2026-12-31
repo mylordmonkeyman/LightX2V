@@ -6,15 +6,49 @@ from pathlib import Path
 import torch
 
 LIBRARY = Path(__file__).with_name("libv100_rms_modulation.so")
+SQUARE_LIBRARY = Path(__file__).with_name("libv100_rms_square.so")
 
 
 class NativeRMSModulation:
-    def __init__(self):
+    def __init__(self, fused_square=False):
         self.lib = ct.CDLL(str(LIBRARY.resolve()))
         self.call = self.lib.lingbot_v100_rms_modulation
         self.call.argtypes = [ct.c_void_p] * 6 + [ct.c_int, ct.c_int, ct.c_void_p]
         self.call.restype = ct.c_int
         self.calls = 0
+        self.square_call = None
+        self.square_calls = 0
+        if fused_square:
+            self.square_lib = ct.CDLL(str(SQUARE_LIBRARY.resolve()))
+            self.square_call = self.square_lib.lingbot_v100_rms_square
+            self.square_call.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_void_p]
+            self.square_call.restype = ct.c_int
+
+    def squared_fp32(self, input_tensor):
+        if self.square_call is None:
+            return input_tensor.to(torch.float32).pow(2)
+        if (
+            input_tensor.ndim != 2
+            or input_tensor.shape[1] != 2048
+            or input_tensor.shape[0] <= 0
+            or input_tensor.dtype != torch.float16
+            or not input_tensor.is_cuda
+            or not input_tensor.is_contiguous()
+            or input_tensor.data_ptr() % 4
+            or torch.cuda.current_device() != input_tensor.device.index
+        ):
+            raise ValueError("Unexpected native square input")
+        output = torch.empty_like(input_tensor, dtype=torch.float32)
+        status = self.square_call(
+            input_tensor.data_ptr(),
+            output.data_ptr(),
+            input_tensor.shape[0],
+            torch.cuda.current_stream(input_tensor.device).cuda_stream,
+        )
+        if status:
+            raise RuntimeError(f"Native RMS square CUDA launch error {status}")
+        self.square_calls += 1
+        return output
 
     def _apply(self, norm_weight, input_tensor, scale, other, residual):
         if input_tensor.ndim != 2 or input_tensor.shape[1] != 2048 or input_tensor.shape[0] <= 0:
@@ -34,7 +68,7 @@ class NativeRMSModulation:
         if torch.cuda.current_device() != input_tensor.device.index:
             raise ValueError("RMS modulation tensors must be on current CUDA device")
         # Keep the original reduction and rsqrt expression unchanged.
-        variance = input_tensor.to(torch.float32).pow(2).mean(-1, keepdim=True)
+        variance = self.squared_fp32(input_tensor).mean(-1, keepdim=True)
         inv_rms = torch.rsqrt(variance + norm_weight.eps)
         output = torch.empty_like(input_tensor)
         status = self.call(

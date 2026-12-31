@@ -107,7 +107,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise ValueError("Native RMS modulation requires the Phase 30 SM70 modulation path")
             from lightx2v.models.networks.lingbot_video.infer.v100_rms_modulation import NativeRMSModulation
 
-            self.native_rms_modulation = NativeRMSModulation()
+            self.native_rms_modulation = NativeRMSModulation(fused_square=config.get("lingbot_v100_native_rms_square", False))
+        elif config.get("lingbot_v100_native_rms_square", False):
+            raise ValueError("Native RMS square requires native RMS modulation")
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
@@ -517,6 +519,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     del block
             if self.native_rms_modulation is not None:
                 logger.info("LingBot native SM70 RMS modulation cumulative calls: {}", self.native_rms_modulation.calls)
+                if self.native_rms_modulation.square_call is not None:
+                    logger.info("LingBot native SM70 RMS square cumulative calls: {}", self.native_rms_modulation.square_calls)
             elif self.native_modulation is not None:
                 logger.info("LingBot native SM70 modulation cumulative calls: {}", self.native_modulation.calls)
             if self.native_moe_combine is not None:

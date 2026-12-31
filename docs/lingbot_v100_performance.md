@@ -1604,3 +1604,28 @@ Phase 30 control with matching prior library hash/768 calls.
 Smoke test bit patterns for 1/17/20896 tokens and verify all
 768 fused calls and decoded anchor on the full workload.
 No new VRAM limits. GPU build and parity pending.
+
+### Phase 31 measured result — accepted, fastest denoising
+
+Archive `performance-phase31-r18-profile-20261231-221153.zip`.
+Exact decoded anchor, 768 fused RMS modulation calls. DiT
+28.584 s vs 29.350 s Phase 30, steady 6.134/6.140/6.149 s
+vs 6.337/6.350/6.390 s. Peak driver 26816 MiB vs 26976 MiB.
+Overall time 60.383 s vs 59.563 s; model load and text encode
+variation offset the denoising improvement. Retain Phase 31
+for the next isolated computation pilot.
+
+## Phase 32 — fuse FP16-to-FP32 square before RMS reduction
+
+Phase 31 still allocates a full FP32 input cast then a full
+FP32 square before the mean, for each of 768 RMS epilogues.
+Convert half2 to float2 and square each element using
+explicit rounded FP32 multiplication in a single kernel.
+The resulting contiguous FP32 matrix is passed to the same
+Torch mean and rsqrt, not a custom reduction. Keep both
+previous shared libraries intact and record the new hash.
+The synthetic smoke test exhausts finite FP16 bit patterns
+and checks FP32 square and variance parity, plus epilogue
+parity at 1/17/20896 tokens. Require all 768 square calls,
+768 RMS epilogue calls, full decoded anchor and identical
+Phase 31 control identity. No additional VRAM limits.
