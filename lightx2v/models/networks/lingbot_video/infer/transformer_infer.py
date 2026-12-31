@@ -138,6 +138,20 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             if not callable(self.external_attention):
                 raise TypeError("External LingBot attention adapter must be callable")
             logger.info("LingBot external dense attention adapter: {}", spec)
+        self.native_qk_norm = None
+        if config.get("lingbot_v100_native_qk_norm", False):
+            if (
+                self.native_rms_modulation is None
+                or self.native_rms_modulation.square_call is None
+                or self.num_heads != 16
+                or self.head_dim != 128
+                or self.attention_layout != "external"
+                or config.get("rope_type", "torch_complex_rope") != "torch_complex_rope"
+            ):
+                raise ValueError("Native Q/K norm requires Phase 32 SM70 reference with interleaved complex RoPE")
+            from lightx2v.models.networks.lingbot_video.infer.v100_qk_norm import NativeQKNorm
+
+            self.native_qk_norm = NativeQKNorm()
         self.skip_attention_metadata = config.get("lingbot_skip_attention_metadata", False)
         self.skipped_attention_metadata_calls = 0
         if self.skip_attention_metadata and (self.attention_layout != "external" or self.native_rms_modulation is None):
@@ -213,11 +227,14 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             self.qkv_captured = True
 
         self._breakdown_boundary("qk_norm_rope")
-        q, k = weights.attn.rope.apply(
-            weights.attn.norm_q.apply(q),
-            weights.attn.norm_k.apply(k),
-            rotary_emb,
-        )
+        if self.native_qk_norm is not None:
+            q, k = self.native_qk_norm.apply(weights.attn, q, k, rotary_emb)
+        else:
+            q, k = weights.attn.rope.apply(
+                weights.attn.norm_q.apply(q),
+                weights.attn.norm_k.apply(k),
+                rotary_emb,
+            )
         self._breakdown_boundary("attention_backend")
         seq_len = q.shape[0]
         # Only the native backend consumes this CUDA tensor. Avoid the
@@ -526,6 +543,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block
+            if self.native_qk_norm is not None:
+                logger.info("LingBot native SM70 Q/K norm cumulative calls: {}", self.native_qk_norm.calls)
             if self.skip_attention_metadata:
                 logger.info("LingBot skipped attention metadata cumulative calls: {}", self.skipped_attention_metadata_calls)
             if self.native_rms_modulation is not None:

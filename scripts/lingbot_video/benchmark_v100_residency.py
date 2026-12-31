@@ -235,7 +235,7 @@ def host_memory_counters():
     return dict(vmstat=counters, memory_kib=memory)
 
 
-def gate_attention_metadata(previous, identity, sample):
+def gate_phase32(previous, identity, sample):
     gate_double_host(previous, identity, sample, control_phase="32")
     for key in ("native_modulation_library_sha256", "native_rms_modulation_library_sha256", "native_rms_square_library_sha256"):
         if previous.get(key) != identity[key]:
@@ -243,6 +243,13 @@ def gate_attention_metadata(previous, identity, sample):
     for key in ("native_rms_square_calls", "native_rms_modulation_calls"):
         if previous.get(key) != [192, 384, 576, 768]:
             raise RuntimeError(f"Phase 32 coverage mismatch: {key}")
+
+
+def parse_native_qk_norm(log):
+    calls = [int(n) for n in re.findall(r"LingBot native SM70 Q/K norm cumulative calls: (\d+)", log)]
+    if calls != [96, 192, 288, 384]:
+        raise RuntimeError("Expected native Q/K normalization for every block")
+    return calls
 
 
 def parse_attention_metadata(log):
@@ -553,7 +560,10 @@ def main():
     parser.add_argument("--native-rms-modulation", action="store_true", help="Phase 31: fuse FP32 RMS normalization epilogue with modulation")
     parser.add_argument("--native-rms-square", action="store_true", help="Phase 32: fuse half-to-float conversion and FP32 square")
     parser.add_argument("--skip-attention-metadata", action="store_true", help="Phase 33: skip unused CUDA sequence metadata on external dense attention")
+    parser.add_argument("--native-qk-norm", action="store_true", help="Phase 34: fuse Q/K RMS epilogue and conversion for Torch complex RoPE")
     args = parser.parse_args()
+    if args.native_qk_norm and (not args.native_rms_square or args.skip_attention_metadata):
+        parser.error("Native Q/K norm requires the Phase 32 configuration without attention metadata bypass")
     if args.skip_attention_metadata and not args.native_rms_square:
         parser.error("Attention metadata bypass requires Phase 32 native RMS square")
     if args.native_rms_square and not args.native_rms_modulation:
@@ -716,7 +726,7 @@ def main():
                                 identity["workload"] = fingerprint(config, request)
                                 identity["native_rms_modulation_library_sha256"] = hashlib.sha256(rms_library.read_bytes()).hexdigest()
                                 if args.native_rms_square:
-                                    if not args.skip_attention_metadata:
+                                    if not (args.skip_attention_metadata or args.native_qk_norm):
                                         gate_double_host(previous, identity, gpu, control_phase="31")
                                         for key in ("native_modulation_library_sha256", "native_rms_modulation_library_sha256"):
                                             if previous.get(key) != identity[key]:
@@ -730,9 +740,17 @@ def main():
                                     identity["workload"] = fingerprint(config, request)
                                     identity["native_rms_square_library_sha256"] = hashlib.sha256(square_library.read_bytes()).hexdigest()
                                     if args.skip_attention_metadata:
-                                        gate_attention_metadata(previous, identity, gpu)
+                                        gate_phase32(previous, identity, gpu)
                                         config["lingbot_skip_attention_metadata"] = True
                                         identity["workload"] = fingerprint(config, request)
+                                    if args.native_qk_norm:
+                                        gate_phase32(previous, identity, gpu)
+                                        qk_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_qk_norm.so"
+                                        if not qk_library.is_file():
+                                            raise RuntimeError("Build the native SM70 Q/K normalization library before running")
+                                        config["lingbot_v100_native_qk_norm"] = True
+                                        identity["workload"] = fingerprint(config, request)
+                                        identity["native_qk_norm_library_sha256"] = hashlib.sha256(qk_library.read_bytes()).hexdigest()
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -758,7 +776,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -861,6 +879,8 @@ def main():
             summary["compact_modulation"] = parse_compact_modulation(completed_log)
         elif args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
+        if args.native_qk_norm:
+            summary["native_qk_norm_calls"] = parse_native_qk_norm(completed_log)
         if args.skip_attention_metadata:
             summary["skipped_attention_metadata_calls"] = parse_attention_metadata(completed_log)
         if args.native_rms_square:
