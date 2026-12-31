@@ -107,7 +107,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise ValueError("Native RMS modulation requires the Phase 30 SM70 modulation path")
             from lightx2v.models.networks.lingbot_video.infer.v100_rms_modulation import NativeRMSModulation
 
-            self.native_rms_modulation = NativeRMSModulation(fused_square=config.get("lingbot_v100_native_rms_square", False), fused_variance=config.get("lingbot_v100_native_rms_variance", False))
+            self.native_rms_modulation = NativeRMSModulation(
+                fused_square=config.get("lingbot_v100_native_rms_square", False),
+                fused_variance=config.get("lingbot_v100_native_rms_variance", False),
+                full_modulation=config.get("lingbot_v100_native_rms_full", False),
+            )
         elif config.get("lingbot_v100_native_rms_square", False):
             raise ValueError("Native RMS square requires native RMS modulation")
         self.external_attention = None
@@ -559,6 +563,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 logger.info("LingBot skipped attention metadata cumulative calls: {}", self.skipped_attention_metadata_calls)
             if self.native_rms_modulation is not None:
                 logger.info("LingBot native SM70 RMS modulation cumulative calls: {}", self.native_rms_modulation.calls)
+                if self.native_rms_modulation.full_call is not None:
+                    logger.info("LingBot native SM70 full RMS modulation cumulative calls: {}", self.native_rms_modulation.full_calls)
                 if self.native_rms_modulation.variance is not None:
                     logger.info("LingBot native SM70 modulation variance cumulative calls: {}", self.native_rms_modulation.variance.calls)
                 if self.native_rms_modulation.square_call is not None:

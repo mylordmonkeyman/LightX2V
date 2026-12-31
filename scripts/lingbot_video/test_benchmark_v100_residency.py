@@ -11,6 +11,18 @@ import benchmark_v100_residency as bench
 
 
 class ResidencyTests(unittest.TestCase):
+    def test_native_full_rms(self):
+        log = "".join(
+            f"LingBot native SM70 full RMS modulation cumulative calls: {n}\nLingBot native SM70 modulation variance cumulative calls: 0\nLingBot native SM70 Q/K variance cumulative calls: {n // 2}\nLingBot native SM70 RMS square cumulative calls: 0\n"
+            for n in (192, 384, 576, 768)
+        )
+        self.assertEqual(bench.parse_native_full_rms(log), [192, 384, 576, 768])
+        self.assertEqual(bench.parse_native_variance(log, full_rms=True)["modulation"], [0, 0, 0, 0])
+        with self.assertRaises(RuntimeError):
+            bench.parse_native_full_rms(log.replace("calls: 576", "calls: 575"))
+        with self.assertRaises(RuntimeError):
+            bench.parse_native_variance(log)
+
     def test_native_full_qk(self):
         log = "".join(
             f"LingBot native SM70 full Q/K cumulative launches: {n}\nLingBot native SM70 modulation variance cumulative calls: {n * 4}\nLingBot native SM70 Q/K variance cumulative calls: 0\nLingBot native SM70 RMS square cumulative calls: 0\n"
