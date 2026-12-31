@@ -1110,3 +1110,44 @@ configuration. No new GPU headroom limit.
 python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way \
  --previous reference-results/performance-phase16a-r18-profile-20261230-235550/summary.json
 ```
+
+### Phase 17A measured result (2026-12-31 UTC)
+
+Accepted exact decoded RGB24 anchor on commit
+`89fea0a73d4985795965720050e60c3b16baabbd`; same GPU, boot, native
+combine library and affinity as Phase 16A.
+
+| Stage | 16A seconds | 17A seconds |
+| --- | ---: | ---: |
+| Load models | 21.768 | 19.437 |
+| Text encoder | 11.094 | 2.312 |
+| DiT | 31.914 | 30.938 |
+| VAE decoder | 7.251 | 7.208 |
+| Pipeline | 51.331 | 41.614 |
+| Total | 77.877 | 65.151 |
+
+Driver peak 29,836 MiB vs 29,816 control; exact decoded RGB24 hash.
+One-way text saves 8.782 s in measured encoder time; total improvement
+12.726 s includes unrelated stage variability. Retain this option in
+the next pilot.
+
+## Phase 18 — decoder-only VAE one-way transfer
+
+The VAE too currently migrates all model tensors to GPU and copies
+them back after decoding. In the opt-in SM70 mixed VAE T2V path,
+temporarily bind GPU copies of the decoder and post_quant_conv
+parameters/buffers using functional_call through a forward that
+delegates to the existing decode. Do not upload vision encoder
+or quant_conv weights; those are unused for decoding. Preserve
+original CPU tensors, decoder chunk loop, Conv3d precision and
+channels-last layout, cache clearing, decoded pixels and frame
+handling. Keep I2V and other tasks on the current path. Measure
+uploaded bytes, upload/decode/release time; require one marker and
+exact decoded hash before accepting. This is a cold full generation
+comparison to Phase 17A; actual VAE time saving unknown. No default
+changes or additional VRAM stop limits.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way --vae-one-way \
+ --previous reference-results/performance-phase17a-r18-profile-20261231-002751/summary.json
+```

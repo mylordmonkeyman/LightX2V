@@ -1,12 +1,14 @@
 import gc
 import json
 import os
+from time import perf_counter
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+from lightx2v_platform.base.global_var import AI_DEVICE
 from loguru import logger
 from safetensors import safe_open
 
@@ -23,7 +25,6 @@ from lightx2v.models.video_encoders.hf.cosmos3.vae import (
     unpatchify,
 )
 from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE
-from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -226,6 +227,9 @@ class LingBotVideoAutoencoderKLWanDecodeOnly(nn.Module):
         self._conv_idx = [0]
         self._feat_map = [None] * self._conv_num
 
+    def forward(self, z):
+        return self.decode(z)
+
     def decode(self, z, return_dict=True):
         _, _, num_frame, _, _ = z.shape
         self.clear_cache()
@@ -363,6 +367,16 @@ class LingBotVideoWanVAE:
         requested_dtype = config.get("vae_dtype")
         self.dtype = GET_DTYPE() if requested_dtype is None else DTYPE_MAP[requested_dtype]
         self.channels_last = config.get("vae_channels_last", True)
+        self.one_way_decode = config.get("lingbot_vae_one_way_decode", False)
+        if self.one_way_decode and (
+            not self.cpu_offload
+            or not config.get("lingbot_vae_fp16_conv3d", False)
+            or self.dtype != torch.float32
+            or AI_DEVICE != "cuda"
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() != (7, 0)
+        ):
+            raise ValueError("One-way VAE decoding requires CPU-offloaded SM70 mixed decoder Conv3d")
         self.load()
 
     def load(self):
@@ -443,20 +457,49 @@ class LingBotVideoWanVAE:
             gc.collect()
         return latents
 
+    def _decode_one_way(self, z):
+        # Decode only, preserving the original CPU parameters and the mixed
+        # decoder Conv3d weights/layout. No encoder or quant_conv upload.
+        torch.cuda.synchronize(z.device)
+        start = perf_counter()
+        state = {name: tensor.to(z.device) for name, tensor in list(self.model.named_parameters()) + list(self.model.named_buffers()) if name.startswith(("decoder.", "post_quant_conv."))}
+        torch.cuda.synchronize(z.device)
+        upload_s = perf_counter() - start
+        uploaded_bytes = sum(t.numel() * t.element_size() for t in state.values())
+        start = perf_counter()
+        try:
+            decoded = torch.func.functional_call(self.model, state, (z,), strict=False)
+            torch.cuda.synchronize(z.device)
+            decode_s = perf_counter() - start
+        finally:
+            start = perf_counter()
+            state.clear()
+            self.model.clear_cache()
+        release_s = perf_counter() - start
+        if any(t.device.type != "cpu" for t in list(self.model.parameters()) + list(self.model.buffers())):
+            raise RuntimeError("One-way VAE decode did not restore CPU model state")
+        logger.info("LingBot one-way VAE decode active: uploaded_MiB={:.3f}, upload_s={:.6f}, decode_s={:.6f}, release_s={:.6f}", uploaded_bytes / 2**20, upload_s, decode_s, release_s)
+        return decoded
+
     @torch.no_grad()
     def decode(self, latents, input_info=None):
         save_tensor = input_info.task == "t2i" and bool(input_info.save_result_path) and not input_info.return_result_tensor
-        if self.cpu_offload:
+        one_way = self.one_way_decode and input_info.task == "t2v"
+        if self.cpu_offload and not one_way:
             self.model.to(AI_DEVICE)
-        latents = latents.to(device=next(self.model.parameters()).device, dtype=torch.float32)
+        device = torch.device(AI_DEVICE) if one_way else next(self.model.parameters()).device
+        latents = latents.to(device=device, dtype=torch.float32)
         z_raw = self._dit_latent_to_vae(latents).to(dtype=self.dtype)
         if z_raw.ndim == 5:
             z_raw = z_raw.contiguous(memory_format=torch.channels_last_3d if self.channels_last else torch.contiguous_format)
-        decoded = self.model.decode(z_raw).sample.float().clamp_(-1, 1)
+        output = self._decode_one_way(z_raw) if one_way else self.model.decode(z_raw)
+        decoded = output.sample.float().clamp_(-1, 1)
+        del output
         if self.cpu_offload:
             if not save_tensor:
                 decoded = decoded.cpu()
-            self.model.to("cpu")
+            if not one_way:
+                self.model.to("cpu")
             if hasattr(torch_device_module, "empty_cache"):
                 torch_device_module.empty_cache()
             gc.collect()

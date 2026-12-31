@@ -178,8 +178,12 @@ def gate_vae_cache_trim(previous, control_identity, sample):
         raise RuntimeError("Control run used another GPU")
 
 
-def gate_double_host(previous, control_identity, sample, phase16a_control=False):
-    expected_commit = "b834a17c35d906c3b2dd7251f78d08e57fd1ee5c" if phase16a_control else "4a4b9fc26f7b477b2933921f5c91cd98eda989b0"
+def gate_double_host(previous, control_identity, sample, control_phase="15f"):
+    expected_commit = {
+        "15f": "4a4b9fc26f7b477b2933921f5c91cd98eda989b0",
+        "16a": "b834a17c35d906c3b2dd7251f78d08e57fd1ee5c",
+        "17a": "89fea0a73d4985795965720050e60c3b16baabbd",
+    }[control_phase]
     if (
         not previous
         or not previous.get("accepted")
@@ -188,7 +192,7 @@ def gate_double_host(previous, control_identity, sample, phase16a_control=False)
         or previous.get("resident_blocks") != 18
         or previous.get("commit") != expected_commit
     ):
-        raise RuntimeError("Provide accepted Phase 16A control" if phase16a_control else "Provide accepted Phase 15F 18-resident cache-trim control")
+        raise RuntimeError(f"Provide accepted Phase {control_phase.upper()} 18-resident control")
     for key in ("workload", "timing_only", "cpu_affinity", "boot_id", "native_combine_library_sha256"):
         if previous.get(key) != control_identity[key]:
             raise RuntimeError(f"Control run mismatch: {key}")
@@ -229,7 +233,7 @@ def stage_times(log):
     return result
 
 
-def validate_log(log, count, timing_only, packed=False, native_combine=False, double_host=False, text_one_way=False):
+def validate_log(log, count, timing_only, packed=False, native_combine=False, double_host=False, text_one_way=False, vae_one_way=False):
     if "eager 1CatRT (vendored kernel)" not in log or "LingBot VAE mixed precision: FP16 decoder Conv3d" not in log:
         raise RuntimeError("Expected vendored attention and mixed VAE not confirmed")
     if f"LingBot reference residency: count={count}," not in log:
@@ -247,6 +251,8 @@ def validate_log(log, count, timing_only, packed=False, native_combine=False, do
             raise RuntimeError(f"Unexpected double host speculative pack counts: {speculative}")
     if text_one_way and log.count("LingBot one-way Qwen3VL text encoding active") != 1:
         raise RuntimeError("Expected one-way Qwen3VL text encoder exactly once")
+    if vae_one_way and log.count("LingBot one-way VAE decode active:") != 1:
+        raise RuntimeError("Expected one-way VAE decode exactly once")
     times = stage_times(log)
     if len(times.get("infer_main", [])) != 4 or any(len(times.get(key, [])) != 1 for key in ("Run DiT", "Run VAE Decoder", "Total Cost")):
         raise RuntimeError("Missing or unexpected stage timings")
@@ -326,7 +332,10 @@ def main():
     parser.add_argument("--double-host", action="store_true", help="Phase 16A two pinned host buffers and speculative host packing at fixed residency")
     parser.add_argument("--capture-qkv", action="store_true", help="Phase 16B one-shot actual QKV projection replay capture")
     parser.add_argument("--text-one-way", action="store_true", help="Phase 17A full video pilot of one-way Qwen3VL text encoding")
+    parser.add_argument("--vae-one-way", action="store_true", help="Phase 18 decoder-only one-way VAE transfer")
     args = parser.parse_args()
+    if args.vae_one_way and not args.text_one_way:
+        parser.error("One-way VAE pilot requires validated Phase 17A one-way text configuration")
     if args.text_one_way and (not args.double_host or args.capture_qkv or args.capture_moe):
         parser.error("One-way text pilot requires validated double-host inference without captures")
     if args.capture_qkv and (not args.double_host or args.capture_moe):
@@ -388,8 +397,14 @@ def main():
     assert_device(gpu)
     if gpu_pids() or gpu["used"] > 1024:
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
-    if args.capture_qkv or args.text_one_way:
-        gate_double_host(previous, identity, gpu, phase16a_control=True)
+    if args.vae_one_way:
+        config["lingbot_qwen_one_way_text"] = True
+        identity["workload"] = fingerprint(config, request)
+        gate_double_host(previous, identity, gpu, control_phase="17a")
+        config["lingbot_vae_one_way_decode"] = True
+        identity["workload"] = fingerprint(config, request)
+    elif args.capture_qkv or args.text_one_way:
+        gate_double_host(previous, identity, gpu, control_phase="16a")
         if args.text_one_way:
             config["lingbot_qwen_one_way_text"] = True
             identity["workload"] = fingerprint(config, request)
@@ -405,7 +420,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -477,9 +492,14 @@ def main():
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
-        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way))
+        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way))
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
+        if args.vae_one_way:
+            match = re.search(r"LingBot one-way VAE decode active: uploaded_MiB=([0-9.]+), upload_s=([0-9.]+), decode_s=([0-9.]+), release_s=([0-9.]+)", completed_log)
+            if match is None:
+                raise RuntimeError("Missing one-way VAE timings")
+            summary["vae_one_way"] = dict(zip(("uploaded_mib", "upload_s", "decode_s", "release_s"), map(float, match.groups())))
         if capture_path is not None:
             marker = "MoE" if args.capture_moe else "QKV"
             if not capture_path.is_file() or f"LingBot {marker} operands saved:" not in completed_log:

@@ -125,9 +125,13 @@ class ResidencyTests(unittest.TestCase):
         previous = dict(identity, accepted=True, decoded_sha256=bench.ANCHOR, resident_blocks=18, commit="4a4b9fc26f7b477b2933921f5c91cd98eda989b0", gpu_uuid="GPU-test", gpu_total_mib=32768)
         bench.gate_double_host(previous, identity, gpu)
         qkv_control = dict(previous, commit="b834a17c35d906c3b2dd7251f78d08e57fd1ee5c")
-        bench.gate_double_host(qkv_control, identity, gpu, phase16a_control=True)
+        bench.gate_double_host(qkv_control, identity, gpu, control_phase="16a")
+        text_control = dict(qkv_control, commit="89fea0a73d4985795965720050e60c3b16baabbd")
+        bench.gate_double_host(text_control, identity, gpu, control_phase="17a")
         with self.assertRaises(RuntimeError):
-            bench.gate_double_host(previous, identity, gpu, phase16a_control=True)
+            bench.gate_double_host(qkv_control, identity, gpu, control_phase="17a")
+        with self.assertRaises(RuntimeError):
+            bench.gate_double_host(previous, identity, gpu, control_phase="16a")
         for changed in ({"resident_blocks": 16}, {"native_combine_library_sha256": "other"}, {"workload": "other"}, {"accepted": False}):
             with self.assertRaises(RuntimeError):
                 bench.gate_double_host(dict(previous, **changed), identity, gpu)
@@ -168,6 +172,10 @@ class ResidencyTests(unittest.TestCase):
         bench.validate_log(double_log, 14, False, packed=True, native_combine=True, double_host=True)
         marker = "LingBot one-way Qwen3VL text encoding active\n"
         bench.validate_log(double_log + marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True)
+        vae_marker = "LingBot one-way VAE decode active: uploaded_MiB=100, upload_s=0.1, decode_s=1.0, release_s=0.001\n"
+        bench.validate_log(double_log + marker + vae_marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True)
+        with self.assertRaisesRegex(RuntimeError, "one-way VAE"):
+            bench.validate_log(double_log + marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True)
         for bad_text_log in (double_log, double_log + marker * 2):
             with self.assertRaisesRegex(RuntimeError, "one-way Qwen3VL"):
                 bench.validate_log(bad_text_log, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True)
