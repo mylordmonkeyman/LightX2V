@@ -124,6 +124,10 @@ class ResidencyTests(unittest.TestCase):
         gpu = {"uuid": "GPU-test", "total": 32768}
         previous = dict(identity, accepted=True, decoded_sha256=bench.ANCHOR, resident_blocks=18, commit="4a4b9fc26f7b477b2933921f5c91cd98eda989b0", gpu_uuid="GPU-test", gpu_total_mib=32768)
         bench.gate_double_host(previous, identity, gpu)
+        qkv_control = dict(previous, commit="b834a17c35d906c3b2dd7251f78d08e57fd1ee5c")
+        bench.gate_double_host(qkv_control, identity, gpu, capture_qkv=True)
+        with self.assertRaises(RuntimeError):
+            bench.gate_double_host(previous, identity, gpu, capture_qkv=True)
         for changed in ({"resident_blocks": 16}, {"native_combine_library_sha256": "other"}, {"workload": "other"}, {"accepted": False}):
             with self.assertRaises(RuntimeError):
                 bench.gate_double_host(dict(previous, **changed), identity, gpu)

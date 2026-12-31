@@ -58,6 +58,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_probed = False
         self.attention_capture_path = config.get("lingbot_attention_capture_path")
         self.attention_captured = False
+        self.qkv_capture_path = config.get("lingbot_qkv_capture_path")
+        self.qkv_captured = False
         self.moe_capture_path = config.get("lingbot_moe_capture_path")
         self.moe_captured = False
         self.native_moe_combine = None
@@ -150,6 +152,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         k = weights.attn.to_k.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         v = weights.attn.to_v.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
+        if self.qkv_capture_path and not self.qkv_captured:
+            from lightx2v.models.networks.lingbot_video.infer.qkv_capture import capture_qkv
+
+            capture_qkv(self.qkv_capture_path, weights.attn, hidden_states, q, k, v)
+            self.qkv_captured = True
 
         q, k = weights.attn.rope.apply(
             weights.attn.norm_q.apply(q),

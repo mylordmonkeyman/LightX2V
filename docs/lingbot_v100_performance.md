@@ -981,3 +981,42 @@ Smoke test both one and two host slots across four passes,
 resident/streamed GPU pointers, exact weights/strides, injected
 failure and reuse. Local GPU unavailable; run smoke before the
 full video. Keep existing defaults.
+
+### Phase 16A result — accepted double host staging
+
+Archive `performance-phase16a-r18-profile-20261230-235550.zip`,
+commit `b834a17c35d906c3b2dd7251f78d08e57fd1ee5c`. Exact decoded
+Phase 12 hash. DiT 31.914 s vs 34.634 s (-7.85%); total 77.877
+vs 78.214 s (startup varied). Driver peak 29816 vs 29812 MiB,
+same DiT allocator peaks. Exposed ready waits 5.583 -> 0.520 s;
+worker wait 0.093 -> 0.512 s. Last three steps log zero ready
+and worker wait at millisecond precision. Host pinned 2.332 GiB.
+All expected speculative packs and cache trim confirmed.
+Defer NUMA tuning: GPU transfer latency is mostly hidden now.
+
+## Phase 16B — real QKV projection capture and combined GEMM pilot
+
+With the earlier optimizations validated, target attention-adjacent
+work. Capture exactly one real pre-QKV activation, actual merged
+weights/biases as used by Default MMWeight, stride-preserving
+individual Q/K/V projection outputs before norm/RoPE. Export CPU
+tensors separately from ZIP; no GPU stacking, no production math
+change. Same accepted 18-resident/trim/double-host workload; this
+is a diagnostic run, not comparable timing.
+
+Replay on an idle SM70: three ordinary mm/addmm with explicit
+FP16 output, exact-check captured outputs, then a three-way
+prepacked combined matrix (column- and row-major), measure both
+strided output slices and explicitly contiguous slices. Exclude
+one-time packed weight construction from timings: adoption would
+require packing on CPU after LoRA merge, preserving checkpoint
+ownership and resident/staging layout, and testing the actual
+attention path. Isolated exactness and speed are necessary, not
+sufficient. Report per-projection parity/errors and median times;
+replay peaks include retained reference tensors and prepacked
+weights and are not production peaks. No production fusion yet.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --capture-qkv \
+ --previous reference-results/performance-phase16a-r18-profile-20261230-235550/summary.json
+```

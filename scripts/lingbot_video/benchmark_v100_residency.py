@@ -178,16 +178,17 @@ def gate_vae_cache_trim(previous, control_identity, sample):
         raise RuntimeError("Control run used another GPU")
 
 
-def gate_double_host(previous, control_identity, sample):
+def gate_double_host(previous, control_identity, sample, capture_qkv=False):
+    expected_commit = "b834a17c35d906c3b2dd7251f78d08e57fd1ee5c" if capture_qkv else "4a4b9fc26f7b477b2933921f5c91cd98eda989b0"
     if (
         not previous
         or not previous.get("accepted")
         or previous.get("diagnostic_timing_not_comparable")
         or previous.get("decoded_sha256") != ANCHOR
         or previous.get("resident_blocks") != 18
-        or previous.get("commit") != "4a4b9fc26f7b477b2933921f5c91cd98eda989b0"
+        or previous.get("commit") != expected_commit
     ):
-        raise RuntimeError("Provide accepted Phase 15F 18-resident cache-trim control")
+        raise RuntimeError("Provide accepted Phase 16A control" if capture_qkv else "Provide accepted Phase 15F 18-resident cache-trim control")
     for key in ("workload", "timing_only", "cpu_affinity", "boot_id", "native_combine_library_sha256"):
         if previous.get(key) != control_identity[key]:
             raise RuntimeError(f"Control run mismatch: {key}")
@@ -321,7 +322,10 @@ def main():
     parser.add_argument("--native-combine", action="store_true", help="Phase 15D/E packed 16/18-resident native weighted combine pilot")
     parser.add_argument("--trim-vae-cache", action="store_true", help="Phase 15F same-count test: release unused PyTorch CUDA cache before VAE decoding")
     parser.add_argument("--double-host", action="store_true", help="Phase 16A two pinned host buffers and speculative host packing at fixed residency")
+    parser.add_argument("--capture-qkv", action="store_true", help="Phase 16B one-shot actual QKV projection replay capture")
     args = parser.parse_args()
+    if args.capture_qkv and (not args.double_host or args.capture_moe):
+        parser.error("QKV capture requires the validated 18-resident double-host configuration")
     if args.double_host and not args.trim_vae_cache:
         parser.error("Double host test requires the validated 18-resident cache-trim configuration")
     if args.trim_vae_cache and (not args.native_combine or args.resident != 18):
@@ -379,7 +383,9 @@ def main():
     assert_device(gpu)
     if gpu_pids() or gpu["used"] > 1024:
         raise RuntimeError("GPU 0 is not idle; stop competing jobs yourself before running")
-    if args.double_host:
+    if args.capture_qkv:
+        gate_double_host(previous, identity, gpu, capture_qkv=True)
+    elif args.double_host:
         gate_double_host(previous, double_host_control_identity, gpu)
     elif args.trim_vae_cache:
         gate_vae_cache_trim(previous, native_control_identity, gpu)
@@ -391,14 +397,15 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
-    capture_path = out.with_name(out.name + "-moe.pt") if args.capture_moe else None
+    capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
+    capture_path = out.with_name(out.name + f"-{capture_kind}.pt") if capture_kind else None
     if capture_path is not None:
         if shutil.disk_usage(out.parent).free < 2 * 2**30:
-            raise RuntimeError("Need 2 GiB of free disk space for a single local MoE block capture")
-        config["lingbot_moe_capture_path"] = str(capture_path)
+            raise RuntimeError("Need 2 GiB of free disk space for a single local block capture")
+        config[f"lingbot_{capture_kind}_capture_path"] = str(capture_path)
     log_file = out / "combined.log"
     summary = dict(identity, gpu_uuid=gpu["uuid"], gpu_total_mib=gpu["total"], resident_blocks=args.resident, accepted=False, phase12_timings_s=stage_times(original_log))
     if args.native_combine:
@@ -406,7 +413,7 @@ def main():
         summary["control_timings_s"] = previous["timings_s"]
         summary["control_driver_peak_used_mib"] = previous["driver_peak_used_mib"]
     if capture_path is not None:
-        summary["moe_capture_path"] = str(capture_path)
+        summary[f"{capture_kind}_capture_path"] = str(capture_path)
         summary["diagnostic_timing_not_comparable"] = True
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -466,9 +473,10 @@ def main():
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
         if capture_path is not None:
-            if not capture_path.is_file() or "LingBot MoE operands saved:" not in log_file.read_text():
-                raise RuntimeError("Expected one real MoE capture")
-            summary["moe_capture_bytes"] = capture_path.stat().st_size
+            marker = "MoE" if args.capture_moe else "QKV"
+            if not capture_path.is_file() or f"LingBot {marker} operands saved:" not in completed_log:
+                raise RuntimeError(f"Expected one real {marker} capture")
+            summary[f"{capture_kind}_capture_bytes"] = capture_path.stat().st_size
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video)], check=True, timeout=30)
         digest = inspect_video(video)
         summary["decoded_sha256"] = digest
