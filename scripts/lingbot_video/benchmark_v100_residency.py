@@ -202,6 +202,13 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         raise RuntimeError("Control run used another GPU")
 
 
+def parse_broadcast_modulation(log):
+    rows = re.findall(r"LingBot broadcast modulation active: tokens=(\d+), width=(\d+), dtype=torch\.(float16|float32), verify_s=([0-9.]+)", log)
+    if len(rows) != 4 or any((int(tokens), int(width)) != (20896, 12288) for tokens, width, _, _ in rows):
+        raise RuntimeError("Expected broadcast modulation verified for all four steps")
+    return [dict(tokens=int(tokens), width=int(width), dtype=dtype, verify_s=float(seconds)) for tokens, width, dtype, seconds in rows]
+
+
 def parse_breakdown(log):
     steps = [json.loads(line) for line in re.findall(r"LingBot breakdown profile: (.+)", log)]
     if len(steps) != 4:
@@ -374,7 +381,10 @@ def main():
     parser.add_argument("--vae-one-way", action="store_true", help="Phase 18 decoder-only one-way VAE transfer")
     parser.add_argument("--parallel-checkpoint", action="store_true", help="Phase 19B scoped four-shard parallel checkpoint loading with eight intra-op threads")
     parser.add_argument("--profile-breakdown", action="store_true", help="Phase 20 diagnostic: fine-grained compute-stream intervals")
+    parser.add_argument("--broadcast-modulation", action="store_true", help="Phase 21: verify timestep rows and broadcast one row in every block")
     args = parser.parse_args()
+    if args.broadcast_modulation and (not args.parallel_checkpoint or args.profile_breakdown):
+        parser.error("Broadcast modulation requires the Phase 19B control without diagnostic breakdown")
     if args.profile_breakdown and not args.parallel_checkpoint:
         parser.error("Breakdown requires the validated Phase 19B configuration")
     if args.parallel_checkpoint and not args.vae_one_way:
@@ -452,13 +462,13 @@ def main():
         config["lingbot_vae_one_way_decode"] = True
         identity["workload"] = fingerprint(config, request)
         if args.parallel_checkpoint:
-            if not args.profile_breakdown:
+            if not (args.profile_breakdown or args.broadcast_modulation):
                 gate_double_host(previous, identity, gpu, control_phase="18")
             config["lingbot_parallel_checkpoint"] = True
             identity["workload"] = fingerprint(config, request)
-            if args.profile_breakdown:
+            if args.profile_breakdown or args.broadcast_modulation:
                 gate_double_host(previous, identity, gpu, control_phase="19b")
-                config["lingbot_profile_breakdown"] = True
+                config["lingbot_profile_breakdown" if args.profile_breakdown else "lingbot_broadcast_modulation"] = True
                 identity["workload"] = fingerprint(config, request)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
@@ -477,7 +487,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -552,6 +562,8 @@ def main():
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
         summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
+        if args.broadcast_modulation:
+            summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
         if args.profile_breakdown:
             summary["breakdown"] = parse_breakdown(completed_log)
         if args.trim_vae_cache:

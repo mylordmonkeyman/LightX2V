@@ -1286,3 +1286,31 @@ to prior speed runs, even if the hash matches.
 python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way --vae-one-way --parallel-checkpoint --profile-breakdown \
  --previous reference-results/performance-phase19b-r18-profile-20261231-022545/summary.json
 ```
+
+### Phase 20 measured result — accepted diagnostic
+
+Archive `performance-phase20-r18-profile-20261231-023337.zip`.
+Anchor matched, peak driver use 29836 MiB. Four passes (192 blocks):
+attention backend 11.038 s, routed experts 7.565 s, pre-attention
+modulation 1.947 s, between attention and FFN 1.420 s, Q/K norm/RoPE
+1.326 s, QKV 1.307 s, router 0.698 s, final residual 0.661 s,
+shared experts 0.595 s, attention out 0.429 s. Total DiT 31.180 s,
+total 67.198 s; not a speed control because of extra event markers.
+
+## Phase 21 — broadcast verified timestep modulation
+
+The pre-infer path expands one t_emb over every token before the
+existing time-modulation GEMM. Each block then adds its own scale
+shift table to the full [20896,12288] tensor, and applies elementwise
+tanh/add operations to the corresponding chunks. Keep the pre-infer
+GEMM unchanged: once per transformer pass compare every actual row
+against the first (torch.equal, with its synchronization cost included
+in timing), fail explicitly if they differ. Feed a [1,12288] view to
+all 48 blocks; the existing elementwise arithmetic broadcasts the
+per-block gates, scales and shifts. No changes to RMS reductions,
+precision, GEMMs, attention, route calculation or weights. The original
+full temb6 remains live in this pilot, so do not claim its allocation
+is eliminated; per-block modulation temporaries should be substantially
+smaller. Different broadcast kernel geometry could change rounding;
+require the exact decoded anchor before accepting. Compare against
+Phase 19B, not Phase 20 diagnostic. No added GPU free-memory threshold.

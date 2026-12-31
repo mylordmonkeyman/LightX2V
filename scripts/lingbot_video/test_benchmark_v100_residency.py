@@ -202,6 +202,13 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_broadcast_modulation(self):
+        marker = "LingBot broadcast modulation active: tokens=20896, width=12288, dtype=torch.float32, verify_s=0.020000\n"
+        self.assertEqual(bench.parse_broadcast_modulation(marker * 4), [dict(tokens=20896, width=12288, dtype="float32", verify_s=0.02)] * 4)
+        for log in (marker * 3, marker * 5, marker.replace("12288", "2048") * 4):
+            with self.assertRaises(RuntimeError):
+                bench.parse_broadcast_modulation(log)
+
     def test_breakdown(self):
         stages = {
             name: {"calls": 48, "seconds": 0.2}

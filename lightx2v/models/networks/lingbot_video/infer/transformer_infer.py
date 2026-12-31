@@ -55,6 +55,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.profile_components = config.get("lingbot_profile_components", False)
         self.component_events = []
         self.profile_breakdown = config.get("lingbot_profile_breakdown", False)
+        self.broadcast_modulation = config.get("lingbot_broadcast_modulation", False)
+        if self.broadcast_modulation and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
+            raise ValueError("Broadcast modulation pilot requires reference CPU block offload")
         self.breakdown_events = []
         self.breakdown_start = None
         if self.profile_breakdown and not self.profile_components:
@@ -331,6 +334,25 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
     def infer(self, block_weights, pre_infer_out):
         hidden_states = pre_infer_out.hidden_states
+        temb6 = pre_infer_out.temb6
+        if self.broadcast_modulation:
+            # Pre-infer expands one timestep embedding over all tokens before
+            # its existing GEMM. Verify the actual result before broadcasting;
+            # do not assume that changing GEMM shape preserves its rounding.
+            if temb6.shape != (hidden_states.shape[0], 6 * self.hidden_size):
+                raise ValueError("Unexpected LingBot timestep modulation shape")
+            start = perf_counter()
+            single_row = temb6[:1]
+            if not torch.equal(temb6, single_row.expand_as(temb6)):
+                raise RuntimeError("LingBot timestep modulation differs across token rows")
+            logger.info(
+                "LingBot broadcast modulation active: tokens={}, width={}, dtype={}, verify_s={:.6f}",
+                temb6.shape[0],
+                temb6.shape[1],
+                temb6.dtype,
+                perf_counter() - start,
+            )
+            temb6 = single_row
         if self.config.get("cpu_offload", False):
             # The synchronous path remains the default; prefetch is opt-in.
             from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -417,7 +439,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                         prefetch.queue_next()
                     if profile:
                         start = perf_counter()
-                    hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
+                    hidden_states = self.run_block(block_idx, block, hidden_states, temb6, pre_infer_out.rotary_emb)
                     # Ensure no kernel still reads the ephemeral GPU weights.
                     if prefetch is None:
                         torch.cuda.synchronize(hidden_states.device)
@@ -458,5 +480,5 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 )
             return hidden_states
         for block_idx, block in enumerate(block_weights.blocks):
-            hidden_states = self.run_block(block_idx, block, hidden_states, pre_infer_out.temb6, pre_infer_out.rotary_emb)
+            hidden_states = self.run_block(block_idx, block, hidden_states, temb6, pre_infer_out.rotary_emb)
         return hidden_states
