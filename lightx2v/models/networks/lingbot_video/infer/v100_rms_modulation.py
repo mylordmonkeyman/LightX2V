@@ -1,0 +1,60 @@
+"""SM70 FP32 RMS normalization epilogue fused with modulation."""
+
+import ctypes as ct
+from pathlib import Path
+
+import torch
+
+LIBRARY = Path(__file__).with_name("libv100_rms_modulation.so")
+
+
+class NativeRMSModulation:
+    def __init__(self):
+        self.lib = ct.CDLL(str(LIBRARY.resolve()))
+        self.call = self.lib.lingbot_v100_rms_modulation
+        self.call.argtypes = [ct.c_void_p] * 6 + [ct.c_int, ct.c_int, ct.c_void_p]
+        self.call.restype = ct.c_int
+        self.calls = 0
+
+    def _apply(self, norm_weight, input_tensor, scale, other, residual):
+        if input_tensor.ndim != 2 or input_tensor.shape[1] != 2048 or input_tensor.shape[0] <= 0:
+            raise ValueError("Expected [tokens, 2048] RMS input")
+        weight = norm_weight._get_actual_weight()
+        other_shape = input_tensor.shape if residual else (1, 2048)
+        if weight is None or weight.shape != (2048,) or scale.shape != (1, 2048) or other.shape != other_shape:
+            raise ValueError("Unexpected RMS modulation operands")
+        for tensor, dtype, alignment in (
+            (input_tensor, torch.float16, 4),
+            (weight, torch.float32, 8),
+            (scale, torch.float32, 8),
+            (other, torch.float16 if residual else torch.float32, 4 if residual else 8),
+        ):
+            if tensor.dtype != dtype or tensor.device != input_tensor.device or not tensor.is_cuda or not tensor.is_contiguous() or tensor.data_ptr() % alignment:
+                raise ValueError("Unexpected RMS modulation tensor dtype, layout or alignment")
+        if torch.cuda.current_device() != input_tensor.device.index:
+            raise ValueError("RMS modulation tensors must be on current CUDA device")
+        # Keep the original reduction and rsqrt expression unchanged.
+        variance = input_tensor.to(torch.float32).pow(2).mean(-1, keepdim=True)
+        inv_rms = torch.rsqrt(variance + norm_weight.eps)
+        output = torch.empty_like(input_tensor)
+        status = self.call(
+            input_tensor.data_ptr(),
+            inv_rms.data_ptr(),
+            weight.data_ptr(),
+            scale.data_ptr(),
+            other.data_ptr(),
+            output.data_ptr(),
+            input_tensor.shape[0],
+            int(residual),
+            torch.cuda.current_stream(input_tensor.device).cuda_stream,
+        )
+        if status:
+            raise RuntimeError(f"Native RMS modulation CUDA launch error {status}")
+        self.calls += 1
+        return output
+
+    def affine(self, norm_weight, input_tensor, scale, shift):
+        return self._apply(norm_weight, input_tensor, scale, shift, False)
+
+    def residual(self, norm_weight, input_tensor, gate, hidden):
+        return self._apply(norm_weight, input_tensor, gate, hidden, True)

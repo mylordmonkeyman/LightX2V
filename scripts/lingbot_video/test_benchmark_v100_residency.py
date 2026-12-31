@@ -206,6 +206,9 @@ class ResidencyTests(unittest.TestCase):
     def test_native_modulation_coverage(self):
         log = "\n".join(f"LingBot native SM70 modulation cumulative calls: {n}" for n in (192, 384, 576, 768))
         self.assertEqual(bench.parse_native_modulation(log), [192, 384, 576, 768])
+        self.assertEqual(bench.parse_native_modulation(log.replace("SM70 modulation", "SM70 RMS modulation"), rms=True), [192, 384, 576, 768])
+        with self.assertRaises(RuntimeError):
+            bench.parse_native_modulation(log, rms=True)
         for bad in (log.replace("768", "767"), log.splitlines()[0], log + "\n" + log):
             with self.assertRaises(RuntimeError):
                 bench.parse_native_modulation(bad)

@@ -1579,3 +1579,28 @@ inputs and signed zeros/small values at 1, 17, 20896 tokens,
 compare FP16 bit patterns against eager Torch. Then run the
 Phase 27 18-block control configuration with native modulation
 only. No memory limits or default operator changes.
+
+### Phase 30 measured result — accepted, new fastest
+
+Archive `performance-phase30-r18-profile-20261231-053654`.
+All 768 fused calls, 138 transfers, exact decoded anchor.
+First DiT step 10.207 s, subsequent 6.337/6.350/6.390 s;
+DiT 29.350 s vs Phase 27 30.242 s, total 59.563 vs 60.923 s.
+Peak driver 26976 MiB, unchanged. Keep Phase 30.
+
+## Phase 31 — fuse RMS normalization epilogue into SM70 modulation
+
+RMSWeightFP32.apply first computes FP32 variance and rsqrt,
+multiplies FP16 input by the FP32 inverse RMS and FP32 norm
+weight, then rounds to input FP16 dtype. Keep variance and
+rsqrt expression in PyTorch; fuse the two separately rounded
+FP32 multiplications, explicit FP16 norm rounding, and Phase 30
+affine or gated residual sequence. Only contiguous FP16 inputs
+and FP32 norm weights, FP32 broadcast scale/gate/shift are
+accepted. The actual weight lookup is preserved. No reduction,
+attention, GEMM, or precision changes. Separate native library
+preserves Phase 30 binary identity; require the accepted
+Phase 30 control with matching prior library hash/768 calls.
+Smoke test bit patterns for 1/17/20896 tokens and verify all
+768 fused calls and decoded anchor on the full workload.
+No new VRAM limits. GPU build and parity pending.
