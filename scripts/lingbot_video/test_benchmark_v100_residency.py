@@ -178,7 +178,7 @@ class ResidencyTests(unittest.TestCase):
         bench.validate_log(double_log + marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True)
         vae_marker = "LingBot one-way VAE decode active: uploaded_MiB=100, upload_s=0.1, decode_s=1.0, release_s=0.001\n"
         bench.validate_log(double_log + marker + vae_marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True)
-        checkpoint_marker = "LingBot parallel checkpoint active: files=13, workers=4, threads=8, seconds=4.0, peak_rss_MiB=60000\n"
+        checkpoint_marker = "LingBot parallel checkpoint active: files=13, workers=4, threads=8, seconds=4.0, peak_rss_MiB=60000, original_threads=32, restored_threads=32\n"
         bench.validate_log(
             double_log + marker + vae_marker + checkpoint_marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True, parallel_checkpoint=True
         )
@@ -194,6 +194,13 @@ class ResidencyTests(unittest.TestCase):
         for bad in (log.replace("transferred=34", "transferred=36"), log.replace("vendored kernel", "fallback"), log.replace("process_peak_reserved_GiB", "missing")):
             with self.assertRaises(RuntimeError):
                 bench.validate_log(bad, 14, False)
+
+    def test_parallel_checkpoint_thread_restoration(self):
+        log = "LingBot parallel checkpoint active: files=13, workers=4, threads=8, seconds=4.0, peak_rss_MiB=60000, original_threads=32, restored_threads=32"
+        self.assertEqual(bench.parse_parallel_checkpoint(log)["restored_threads"], 32)
+        for bad in (log.replace("restored_threads=32", "restored_threads=8"), log.replace("original_threads=32", "original_threads=16"), log.replace("files=13", "files=12"), log + "\n" + log):
+            with self.assertRaises(RuntimeError):
+                bench.parse_parallel_checkpoint(bad)
 
     def test_low_vram_is_telemetry_only(self):
         gpu = dict(name="Tesla V100", uuid="GPU-test", total=32768, used=4, limit=200, persistence="Enabled", temp=40, power=30)

@@ -201,6 +201,16 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         raise RuntimeError("Control run used another GPU")
 
 
+def parse_parallel_checkpoint(log):
+    matches = re.findall(r"LingBot parallel checkpoint active: files=(\d+), workers=4, threads=8, seconds=([0-9.]+), peak_rss_MiB=([0-9.]+), original_threads=(\d+), restored_threads=(\d+)", log)
+    if len(matches) != 1 or int(matches[0][0]) != 13:
+        raise RuntimeError("Expected all thirteen parallel checkpoint shards and timing")
+    files, seconds, rss, original, restored = matches[0]
+    if int(original) != 32 or original != restored:
+        raise RuntimeError("Expected original 32 intra-op threads restored before LoRA merge")
+    return dict(files=int(files), workers=4, threads=8, seconds=float(seconds), peak_rss_mib=float(rss), original_threads=int(original), restored_threads=int(restored))
+
+
 def parse_vae_cache_boundary(log):
     fields = ("driver_used_mib", "allocated_mib", "reserved_mib", "peak_allocated_mib", "peak_reserved_mib")
     pattern = r"LingBot VAE cache boundary: stage=(\w+)" + "".join(rf", {field}=(\d+)" for field in fields)
@@ -336,7 +346,7 @@ def main():
     parser.add_argument("--capture-qkv", action="store_true", help="Phase 16B one-shot actual QKV projection replay capture")
     parser.add_argument("--text-one-way", action="store_true", help="Phase 17A full video pilot of one-way Qwen3VL text encoding")
     parser.add_argument("--vae-one-way", action="store_true", help="Phase 18 decoder-only one-way VAE transfer")
-    parser.add_argument("--parallel-checkpoint", action="store_true", help="Phase 19A four-shard parallel checkpoint loading with eight intra-op threads")
+    parser.add_argument("--parallel-checkpoint", action="store_true", help="Phase 19B scoped four-shard parallel checkpoint loading with eight intra-op threads")
     args = parser.parse_args()
     if args.parallel_checkpoint and not args.vae_one_way:
         parser.error("Parallel checkpoint pilot requires validated Phase 18 configuration")
@@ -361,8 +371,8 @@ def main():
 
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
     os.environ.pop("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", None)
-    if args.parallel_checkpoint:
-        os.environ.update(OMP_NUM_THREADS="8", MKL_NUM_THREADS="8")
+    if args.parallel_checkpoint and any(os.environ.get(key) is not None for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")):
+        raise RuntimeError("Unset OMP_NUM_THREADS and MKL_NUM_THREADS to match Phase 18 before running the scoped pilot")
     commit = command("git", "-C", str(ROOT), "rev-parse", "HEAD")
     changes = command("git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no")
     if changes:
@@ -433,7 +443,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'19a' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -509,11 +519,8 @@ def main():
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
         if args.parallel_checkpoint:
-            match = re.search(r"LingBot parallel checkpoint active: files=(\d+), workers=4, threads=8, seconds=([0-9.]+), peak_rss_MiB=([0-9.]+)", completed_log)
-            if match is None or int(match[1]) != 13:
-                raise RuntimeError("Expected all thirteen parallel checkpoint shards and timing")
-            summary["parallel_checkpoint"] = dict(files=int(match[1]), workers=4, threads=8, seconds=float(match[2]), peak_rss_mib=float(match[3]))
-            summary["cpu_thread_env"] = {"OMP_NUM_THREADS": "8", "MKL_NUM_THREADS": "8"}
+            summary["parallel_checkpoint"] = parse_parallel_checkpoint(completed_log)
+            summary["cpu_thread_env"] = {key: os.environ.get(key) for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")}
         if args.vae_one_way:
             match = re.search(r"LingBot one-way VAE decode active: uploaded_MiB=([0-9.]+), upload_s=([0-9.]+), decode_s=([0-9.]+), release_s=([0-9.]+)", completed_log)
             if match is None:

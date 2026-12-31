@@ -1225,3 +1225,32 @@ GPU headroom rule.
 python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way --vae-one-way --parallel-checkpoint \
  --previous reference-results/performance-phase18-r18-profile-20261231-012906/summary.json
 ```
+
+### Phase 19A measured result — rejected
+
+All 13 shards loaded in 6.653575 s, peak RSS 114650 MiB (includes
+mapped file pages; not a separate physical-memory measurement).
+Load models 17.013 s vs Phase 18 22.724 s. DiT 31.518 s, VAE
+6.920 s, total 63.711 s vs 69.564 s. Driver peak identical at
+29836 MiB. However decoded RGB24 hash was
+5ebbf96f754635ddb4be4df1df2f541749a46f9d7c765751b693c3e88c53bfbf
+rather than anchor. Actual decoded MP4 comparison: 56,558,651 of
+58,705,920 RGB byte values differ; mean absolute 17.8275/255,
+RMSE 28.2347/255. Do not adopt. Thread environment globally changed
+to eight threads, plausibly changing FP32 LoRA merge rounding or
+other CPU work; not yet proven.
+
+## Phase 19B — scope CPU threading to checkpoint loading
+
+Do not override OMP/MKL environment (require unset for this pilot).
+Keep four worker/8 intra-op loading, set original main intra-op
+thread count aside, initialize each worker with eight threads under
+a lock and wait for all to initialize before converting. Restore
+original main intra-op threads in finally, after pool teardown and
+before LoRA merge or other inference. Require marker logging
+original/restored 32 threads on this host. PyTorch runtime thread
+setting restoration is not a guarantee of identical numerical
+results; require exact RGB24 anchor against accepted Phase 18,
+not rejected 19A. No new VRAM or host memory threshold. Parallel
+loading remains opt-in. If parity still fails, isolate full
+checkpoint loading/LoRA and CPU thread configuration independently.

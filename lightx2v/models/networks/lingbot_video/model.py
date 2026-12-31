@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from resource import RUSAGE_SELF, getrusage
+from threading import Barrier, Lock
 from time import perf_counter
 
 import torch
@@ -71,15 +72,8 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
     def _load_ckpt(self, unified_dtype, sensitive_layer):
         if not self.config.get("lingbot_parallel_checkpoint", False):
             return super()._load_ckpt(unified_dtype, sensitive_layer)
-        if (
-            not self.cpu_offload
-            or not self.config.get("lingbot_video_reference_offload", False)
-            or self.device.type != "cpu"
-            or self.use_tp
-            or self._checkpoint_metadata is not None
-            or torch.get_num_threads() != 8
-        ):
-            raise ValueError("Parallel LingBot checkpoint requires private CPU reference loading with eight intra-op threads (OMP_NUM_THREADS=8 MKL_NUM_THREADS=8)")
+        if not self.cpu_offload or not self.config.get("lingbot_video_reference_offload", False) or self.device.type != "cpu" or self.use_tp or self._checkpoint_metadata is not None:
+            raise ValueError("Parallel LingBot checkpoint requires private CPU reference loading without checkpoint metadata")
         files = self._checkpoint_files(self._checkpoint_path(quantized=False))
         if not files or any(not path.endswith(".safetensors") for path in files):
             raise ValueError("Parallel LingBot checkpoint requires safetensors shards")
@@ -90,21 +84,47 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
             logger.info("Loading weights from {}", path)
             return self._load_safetensor_to_dict(path, unified_dtype, sensitive_layer)
 
+        original_threads = torch.get_num_threads()
+        worker_count = min(4, len(files))
+        # Set the intra-op team size in each Python worker. Serialize runtime
+        # setup and wait for all workers before any weight conversion.
+        init_lock = Lock()
+        initialized = Barrier(worker_count)
+
+        def init_worker():
+            try:
+                with init_lock:
+                    torch.set_num_threads(8)
+                initialized.wait(timeout=30)
+            except BaseException:
+                initialized.abort()
+                raise
+
         start = perf_counter()
         weight_dict = {}
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            # Consume in original serial file order, independent of scheduling.
-            # Only four shards can be actively loaded at once.
-            for weights in pool.map(load, files):
-                overlap = weight_dict.keys() & weights.keys()
-                if overlap:
-                    raise ValueError(f"Duplicate checkpoint keys: {sorted(overlap)[:5]}")
-                weight_dict.update(weights)
+        try:
+            torch.set_num_threads(8)
+            with ThreadPoolExecutor(max_workers=worker_count, initializer=init_worker) as pool:
+                # Consume in original serial file order, independent of scheduling.
+                for weights in pool.map(load, files):
+                    overlap = weight_dict.keys() & weights.keys()
+                    if overlap:
+                        raise ValueError(f"Duplicate checkpoint keys: {sorted(overlap)[:5]}")
+                    weight_dict.update(weights)
+        finally:
+            # Restore before LoRA merge, text encoding or any subsequent work.
+            torch.set_num_threads(original_threads)
+        restored = torch.get_num_threads()
+        if restored != original_threads:
+            raise RuntimeError("Checkpoint loader did not restore original CPU threads")
         logger.info(
-            "LingBot parallel checkpoint active: files={}, workers=4, threads=8, seconds={:.6f}, peak_rss_MiB={:.3f}",
+            "LingBot parallel checkpoint active: files={}, workers={}, threads=8, seconds={:.6f}, peak_rss_MiB={:.3f}, original_threads={}, restored_threads={}",
             len(files),
+            worker_count,
             perf_counter() - start,
             getrusage(RUSAGE_SELF).ru_maxrss / 1024,
+            original_threads,
+            restored,
         )
         return weight_dict
 
