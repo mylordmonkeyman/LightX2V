@@ -390,7 +390,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 # activations/workspace; this is a preflight, not an OOM guarantee.
                 streamed_bytes = max((size for i, size in enumerate(sizes) if i not in resident_indices), default=0)
                 staging_slots = 2 if self.reference_prefetch else 1
-                if resident_bytes + staging_slots * streamed_bytes + 6 * 2**30 > free_bytes:
+                # Phase 23 measured ~1.9 GiB additional peak usage beyond
+                # initial driver usage, residents and two slots. For compact
+                # modulation only, 4 GiB provides >2 GiB over that observed
+                # workspace; keep the original preflight for other paths.
+                workspace_gib = 4 if self.compact_modulation else 6
+                if resident_bytes + staging_slots * streamed_bytes + workspace_gib * 2**30 > free_bytes:
                     raise RuntimeError("Insufficient free VRAM for requested LingBot resident blocks; lower lingbot_reference_resident_blocks")
                 logger.info(
                     "LingBot reference residency: count={}, indices={}, resident_GiB={:.3f}, free_GiB={:.3f}",

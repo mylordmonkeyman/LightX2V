@@ -1366,3 +1366,35 @@ and Phase 22 diagnostic with matching GPU, boot, workload, affinity,
 binary, full decoded parity and all-step 128-row parity.
 Verify four compact markers and the full RGB24 anchor again.
 No additional VRAM threshold; no default configuration changes.
+
+### Phase 23 measured result — accepted
+
+Archive `performance-phase23-r18-profile-20261231-031919.zip`.
+All four compact markers and exact RGB24 anchor. Peak allocated
+26194.944 MiB and driver 26976 MiB match Phase 22. DiT 32.396 s
+vs Phase 21 30.842 s; first pass slower (12.718 vs 10.949 s),
+steady steps 6.543/6.498/6.477 s vs 6.571/6.595/6.577 s.
+Load 17.962 s, total 65.406 s. Steady transfer ready waits
+0.115/0.052/0.056 s; most PCIe transfer already hidden.
+
+## Phase 24 — 20 residents with compact timestep projection
+
+Use exactly the Phase 23 workload, with 20 uniform resident blocks
+instead of 18. Require accepted Phase 23 control and matching GPU,
+boot, affinity, workload, native library and compact markers.
+Existing measured capacity gate: 26976 + 2*1200 = 29376 MiB
+projected driver use versus 32768 MiB total, not a guarantee.
+Expected transfers 48/28/28/28 instead of 48/30/30/30; about
+6.996 GiB less H2D and host packing across the request.
+
+Phase 23 preflight observed 30.867 GiB free, 20.990 GiB resident,
+2.332 GiB two slots and peak 26.344 GiB driver used; incremental
+workspace above those known quantities is about 1.889 GiB.
+The original 6 GiB workspace preflight would reject 20 residents
+despite measured capacity. For compact modulation only use 4 GiB
+workspace estimate (more than twice the measured increment);
+20*1.166 + 2.332 + 4 = 29.652 GiB, within observed preflight
+free. Other configurations retain the old estimate. No runtime
+free-memory cutoff; actual PyTorch OOM and existing supervision
+remain authoritative. The extra residents may have limited speed
+benefit since most transfer was hidden. Require decoded parity.

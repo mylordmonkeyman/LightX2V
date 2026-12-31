@@ -202,6 +202,26 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_compact_residency_gate(self):
+        identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="binary")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            commit="136d90a277ef317dcfcdf751c868d3820667a73e",
+            accepted=True,
+            decoded_sha256=bench.ANCHOR,
+            resident_blocks=18,
+            gpu_uuid=gpu["uuid"],
+            gpu_total_mib=gpu["total"],
+            driver_peak_used_mib=26976,
+            peak_reserved_mib=26530,
+            compact_modulation=dict(rows=128, tokens=20896, width=12288, storage_bytes=49152, steps=4),
+        )
+        bench.gate_compact_residency(previous, identity, gpu)
+        for change in ({"driver_peak_used_mib": 31000}, {"peak_reserved_mib": 31000}, {"compact_modulation": {}}, {"workload": "other"}, {"diagnostic_timing_not_comparable": True}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_compact_residency(dict(previous, **change), identity, gpu)
+
     def test_compact_modulation_gate_and_log(self):
         identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="binary")
         gpu = {"uuid": "GPU-test", "total": 32768}

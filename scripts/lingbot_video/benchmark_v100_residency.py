@@ -17,7 +17,7 @@ from pathlib import Path
 ANCHOR = "1365e963baa532486b20acd6b3adabd1f8a6d45248f06c02f97472d46900221d"
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "/var/lib/llama/models/lingbot-video-moe-30b-a3b"
-COUNTS = (12, 14, 16, 18)
+COUNTS = (12, 14, 16, 18, 20)
 # Round up the observed 1.166 GiB/block. This is a planning bound, not a guarantee.
 BLOCK_MIB = 1200
 GPU_FIELDS = "name,uuid,memory.total,memory.used,power.limit,persistence_mode,temperature.gpu,power.draw"
@@ -136,6 +136,10 @@ def gate_candidate(count, previous, identity, sample):
             raise RuntimeError(f"Previous run mismatch: {key}")
     if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
         raise RuntimeError("Previous run used another GPU")
+    assert_projected_capacity(count, previous, sample)
+
+
+def assert_projected_capacity(count, previous, sample):
     # Account for driver-level peak and PyTorch allocator reservation; don't add
     # them (they overlap). Sampling cannot rule out a transient higher peak.
     prior_peak = max(previous["driver_peak_used_mib"], previous.get("peak_reserved_mib") or 0)
@@ -186,6 +190,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "18": "c772ddd659fac3009b0b8da5ea048535d7f365cb",
         "19b": "0d3fe9e50a45833bb31b4332503463624a8763a1",
         "21": "500be06c0fafa3990c6aa28d847cf898be964958",
+        "23": "136d90a277ef317dcfcdf751c868d3820667a73e",
     }[control_phase]
     if (
         not previous
@@ -201,6 +206,13 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
             raise RuntimeError(f"Control run mismatch: {key}")
     if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
         raise RuntimeError("Control run used another GPU")
+
+
+def gate_compact_residency(previous, control_identity, sample):
+    gate_double_host(previous, control_identity, sample, control_phase="23")
+    if previous.get("compact_modulation") != dict(rows=128, tokens=20896, width=12288, storage_bytes=49152, steps=4):
+        raise RuntimeError("Phase 23 must confirm all four compact projections")
+    assert_projected_capacity(20, previous, sample)
 
 
 def gate_compact_probe(probe, probe_identity, sample):
@@ -427,9 +439,11 @@ def main():
     parser.add_argument("--compact-modulation", action="store_true", help="Phase 23: use the verified 128-row projection")
     parser.add_argument("--compact-probe-result", type=Path, help="Accepted Phase 22 diagnostic summary.json")
     args = parser.parse_args()
-    if args.compact_modulation and (not args.broadcast_modulation or args.probe_compact_modulation or not args.compact_probe_result):
-        parser.error("Compact modulation requires Phase 21 broadcast, Phase 22 evidence and no probe")
-    if args.compact_probe_result and not args.compact_modulation:
+    if args.resident == 20 and not args.compact_modulation:
+        parser.error("20 residents require the validated Phase 23 compact modulation configuration")
+    if args.compact_modulation and (not args.broadcast_modulation or args.probe_compact_modulation or (args.resident == 18 and not args.compact_probe_result)):
+        parser.error("Compact modulation requires broadcast, Phase 22 evidence for 18 residents, and no probe")
+    if args.compact_probe_result and (not args.compact_modulation or args.resident != 18):
         parser.error("Compact probe result is only required for Phase 23")
     if args.probe_compact_modulation and not args.broadcast_modulation:
         parser.error("Compact modulation probe requires Phase 21 broadcast modulation")
@@ -447,9 +461,9 @@ def main():
         parser.error("QKV capture requires the validated 18-resident double-host configuration")
     if args.double_host and not args.trim_vae_cache:
         parser.error("Double host test requires the validated 18-resident cache-trim configuration")
-    if args.trim_vae_cache and (not args.native_combine or args.resident != 18):
+    if args.trim_vae_cache and (not args.native_combine or args.resident not in {18, 20}):
         parser.error("Pre-VAE cache trim requires the validated packed 18-resident native combine configuration")
-    if args.native_combine and (not args.packed or args.resident not in {16, 18} or args.timing_only or args.capture_moe):
+    if args.native_combine and (not args.packed or args.resident not in {16, 18, 20} or args.timing_only or args.capture_moe):
         parser.error("Native combine requires packed 16/18-resident profiled workload")
     if args.capture_moe and (not args.packed or args.resident != 12 or args.timing_only):
         parser.error("MoE capture uses the packed 12-resident diagnostic workload")
@@ -522,14 +536,18 @@ def main():
                 config["lingbot_profile_breakdown" if args.profile_breakdown else "lingbot_broadcast_modulation"] = True
                 identity["workload"] = fingerprint(config, request)
                 if args.probe_compact_modulation or args.compact_modulation:
-                    gate_double_host(previous, identity, gpu, control_phase="21")
+                    if args.resident != 20:
+                        gate_double_host(previous, identity, gpu, control_phase="21")
                     if args.compact_modulation:
-                        probe_identity = dict(identity, workload=fingerprint(dict(config, lingbot_probe_compact_modulation=True), request))
-                        gate_compact_probe(json.loads(args.compact_probe_result.read_text()), probe_identity, gpu)
+                        if args.resident != 20:
+                            probe_identity = dict(identity, workload=fingerprint(dict(config, lingbot_probe_compact_modulation=True), request))
+                            gate_compact_probe(json.loads(args.compact_probe_result.read_text()), probe_identity, gpu)
                         config["lingbot_compact_modulation"] = True
                     else:
                         config["lingbot_probe_compact_modulation"] = True
                     identity["workload"] = fingerprint(config, request)
+                    if args.resident == 20:
+                        gate_compact_residency(previous, identity, gpu)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
         if args.text_one_way:
@@ -547,7 +565,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
