@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from resource import RUSAGE_SELF, getrusage
 from threading import Barrier, Lock
 from time import perf_counter
@@ -6,6 +7,7 @@ from time import perf_counter
 import torch
 from lightx2v_platform.base.global_var import AI_DEVICE
 from loguru import logger
+from safetensors import safe_open
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.lingbot_video.infer.post_infer import LingBotVideoPostInfer
@@ -14,6 +16,7 @@ from lightx2v.models.networks.lingbot_video.infer.transformer_infer import LingB
 from lightx2v.models.networks.lingbot_video.weights.post_weights import LingBotVideoPostWeights
 from lightx2v.models.networks.lingbot_video.weights.pre_weights import LingBotVideoPreWeights
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoTransformerWeights
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 
 
 class LingBotVideoTransformerModel(BaseTransformerModel):
@@ -69,8 +72,27 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
         self._init_weights()
         self._init_infer()
 
+    def _load_owned_shard(self, path, unified_dtype, sensitive_layer):
+        # Same filtering and dtype selection as the base safetensors loader.
+        # copy=True also detaches tensors that need no dtype conversion from
+        # the source mmap, allowing the entire shard mapping to be released.
+        remove_keys = getattr(self, "remove_keys", [])
+        preserve_keys = getattr(self, "preserved_keys", None)
+        with safe_open(path, framework="pt", device="cpu") as f:
+            return {
+                key: f.get_tensor(key).to(
+                    dtype=GET_DTYPE() if unified_dtype or all(s not in key for s in sensitive_layer) else GET_SENSITIVE_DTYPE(),
+                    copy=True,
+                )
+                for key in f.keys()
+                if not any(remove_key in key for remove_key in remove_keys) and (preserve_keys is None or any(preserve_key in key for preserve_key in preserve_keys))
+            }
+
     def _load_ckpt(self, unified_dtype, sensitive_layer):
+        owned = self.config.get("lingbot_owned_checkpoint", False)
         if not self.config.get("lingbot_parallel_checkpoint", False):
+            if owned:
+                raise ValueError("Owned checkpoint requires parallel CPU reference loading")
             return super()._load_ckpt(unified_dtype, sensitive_layer)
         if not self.cpu_offload or not self.config.get("lingbot_video_reference_offload", False) or self.device.type != "cpu" or self.use_tp or self._checkpoint_metadata is not None:
             raise ValueError("Parallel LingBot checkpoint requires private CPU reference loading without checkpoint metadata")
@@ -82,7 +104,8 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
             if torch.get_num_threads() != 8:
                 raise RuntimeError("Unexpected worker intra-op thread count")
             logger.info("Loading weights from {}", path)
-            return self._load_safetensor_to_dict(path, unified_dtype, sensitive_layer)
+            loader = self._load_owned_shard if owned else self._load_safetensor_to_dict
+            return loader(path, unified_dtype, sensitive_layer)
 
         original_threads = torch.get_num_threads()
         worker_count = min(4, len(files))
@@ -126,6 +149,13 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
             original_threads,
             restored,
         )
+        if owned:
+            # Linux separates anonymous and file-backed resident pages.
+            fields = {"VmRSS", "RssAnon", "RssFile", "RssShmem", "VmSwap"}
+            status = {key: int(value.split()[0]) for line in Path("/proc/self/status").read_text().splitlines() for key, _, value in [line.partition(":")] if key in fields}
+            logger.info(
+                "LingBot owned checkpoint active: files={}, rss_kib={}, anon_kib={}, file_kib={}, swap_kib={}", len(files), status["VmRSS"], status["RssAnon"], status["RssFile"], status["VmSwap"]
+            )
         return weight_dict
 
     def _apply_weights(self, weight_dict=None):

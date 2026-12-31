@@ -231,6 +231,24 @@ def host_memory_counters():
     return dict(vmstat=counters, memory_kib=memory)
 
 
+def parse_owned_checkpoint(log):
+    matches = re.findall(r"LingBot owned checkpoint active: files=(\d+), rss_kib=(\d+), anon_kib=(\d+), file_kib=(\d+), swap_kib=(\d+)", log)
+    if len(matches) != 1 or int(matches[0][0]) != 13:
+        raise RuntimeError("Expected all thirteen independently owned checkpoint shards")
+    return dict(zip(("files", "rss_kib", "anon_kib", "file_kib", "swap_kib"), map(int, matches[0])))
+
+
+def process_memory(pid):
+    fields = {"VmRSS", "RssAnon", "RssFile", "RssShmem", "VmSwap", "VmHWM"}
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    except ProcessLookupError:
+        return {}
+    except FileNotFoundError:
+        return {}
+    return {key: int(value.split()[0]) for line in lines for key, _, value in [line.partition(":")] if key in fields}
+
+
 def parse_raw_host_pack(log, count):
     rows = [tuple(map(int, row)) for row in re.findall(r"LingBot raw host pack profile: calls=(\d+), minor_faults=(\d+), major_faults=(\d+)", log)]
     if [row[0] for row in rows] != [48] + [48 - count] * 3:
@@ -404,7 +422,7 @@ def stop_process(process):
         process.wait()
 
 
-def supervised_run(args, log_file, telemetry, initial):
+def supervised_run(args, log_file, telemetry, initial, host_profile=False):
     samples = [initial]
     start = time.monotonic()
     with log_file.open("a") as log, telemetry.open("w") as trace:
@@ -420,6 +438,9 @@ def supervised_run(args, log_file, telemetry, initial):
                 if time.monotonic() - start > 480:
                     raise RuntimeError("Eight-minute inference timeout")
                 sample = gpu_sample()
+                if host_profile:
+                    sample["process_memory_kib"] = process_memory(process.pid)
+                    sample["host_memory"] = host_memory_counters()
                 record(sample)
                 samples.append(sample)
                 assert_device(sample)
@@ -470,7 +491,10 @@ def main():
     parser.add_argument("--compact-probe-result", type=Path, help="Accepted Phase 22 diagnostic summary.json")
     parser.add_argument("--raw-host-pack", action="store_true", help="Phase 25: direct physical byte copies into the existing pinned host slots")
     parser.add_argument("--numa-policy", choices=("default", "interleave"), help="Phase 26 matched child memory-policy A/B on the two-node host")
+    parser.add_argument("--owned-checkpoint", action="store_true", help="Phase 27: detach same-dtype safetensors from source mappings")
     args = parser.parse_args()
+    if args.owned_checkpoint and (args.resident != 18 or not args.compact_modulation or args.raw_host_pack or args.numa_policy or args.compact_probe_result):
+        parser.error("Owned checkpoint requires Phase 23 at 18 residents without other experimental flags")
     if args.numa_policy and (args.resident != 18 or not args.compact_modulation or args.raw_host_pack or args.compact_probe_result):
         parser.error("NUMA comparison requires accepted Phase 23 at 18 residents with ordinary host packing")
     if args.raw_host_pack and (args.resident != 18 or not args.compact_modulation or args.compact_probe_result):
@@ -478,7 +502,7 @@ def main():
     if args.resident == 20 and not args.compact_modulation:
         parser.error("20 residents require the validated Phase 23 compact modulation configuration")
     if args.compact_modulation and (
-        not args.broadcast_modulation or args.probe_compact_modulation or (args.resident == 18 and not (args.raw_host_pack or args.numa_policy or args.compact_probe_result))
+        not args.broadcast_modulation or args.probe_compact_modulation or (args.resident == 18 and not (args.raw_host_pack or args.numa_policy or args.owned_checkpoint or args.compact_probe_result))
     ):
         parser.error("Compact modulation requires broadcast, Phase 22 evidence for 18 residents, and no probe")
     if args.compact_probe_result and (not args.compact_modulation or args.resident != 18):
@@ -574,10 +598,10 @@ def main():
                 config["lingbot_profile_breakdown" if args.profile_breakdown else "lingbot_broadcast_modulation"] = True
                 identity["workload"] = fingerprint(config, request)
                 if args.probe_compact_modulation or args.compact_modulation:
-                    if args.resident != 20 and not (args.raw_host_pack or args.numa_policy):
+                    if args.resident != 20 and not (args.raw_host_pack or args.numa_policy or args.owned_checkpoint):
                         gate_double_host(previous, identity, gpu, control_phase="21")
                     if args.compact_modulation:
-                        if args.resident != 20 and not (args.raw_host_pack or args.numa_policy):
+                        if args.resident != 20 and not (args.raw_host_pack or args.numa_policy or args.owned_checkpoint):
                             probe_identity = dict(identity, workload=fingerprint(dict(config, lingbot_probe_compact_modulation=True), request))
                             gate_compact_probe(json.loads(args.compact_probe_result.read_text()), probe_identity, gpu)
                         config["lingbot_compact_modulation"] = True
@@ -588,6 +612,10 @@ def main():
                         gate_compact_residency(previous, identity, gpu)
                     if args.numa_policy:
                         gate_double_host(previous, identity, gpu, control_phase="23")
+                    if args.owned_checkpoint:
+                        gate_double_host(previous, identity, gpu, control_phase="23")
+                        config["lingbot_owned_checkpoint"] = True
+                        identity["workload"] = fingerprint(config, request)
                     if args.raw_host_pack:
                         gate_double_host(previous, identity, gpu, control_phase="23")
                         config["lingbot_raw_host_pack"] = True
@@ -609,7 +637,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -688,10 +716,10 @@ def main():
         assert_device(before_run)
         if before_run["uuid"] != gpu["uuid"] or gpu_pids() or before_run["used"] > 1024:
             raise RuntimeError("GPU identity or idle status changed before inference")
-        if args.numa_policy:
+        if args.numa_policy or args.owned_checkpoint:
             summary["host_memory_before"] = host_memory_counters()
-        samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
-        if args.numa_policy:
+        samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run, host_profile=args.owned_checkpoint)
+        if args.numa_policy or args.owned_checkpoint:
             summary["host_memory_after"] = host_memory_counters()
             before = summary["host_memory_before"]["vmstat"]
             after = summary["host_memory_after"]["vmstat"]
@@ -701,6 +729,11 @@ def main():
         if args.numa_policy:
             summary["numa_policy_observed"] = parse_numa_policy(completed_log, args.numa_policy)
         summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
+        if args.owned_checkpoint:
+            summary["owned_checkpoint"] = parse_owned_checkpoint(completed_log)
+            process_samples = [s["process_memory_kib"] for s in samples if s.get("process_memory_kib")]
+            if process_samples:
+                summary["process_sample_peak_kib"] = {key: max(s.get(key, 0) for s in process_samples) for key in process_samples[0]}
         if args.raw_host_pack:
             summary["raw_host_pack"] = parse_raw_host_pack(completed_log, args.resident)
         if args.compact_modulation:

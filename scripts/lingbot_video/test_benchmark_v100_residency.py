@@ -1,6 +1,7 @@
 """CPU-only checks for the Phase 13 benchmark harness."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -201,6 +202,15 @@ class ResidencyTests(unittest.TestCase):
         for bad in (log.replace("restored_threads=32", "restored_threads=8"), log.replace("original_threads=32", "original_threads=16"), log.replace("files=13", "files=12"), log + "\n" + log):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
+
+    def test_owned_checkpoint_marker(self):
+        log = "LingBot owned checkpoint active: files=13, rss_kib=60000, anon_kib=55000, file_kib=5000, swap_kib=0"
+        self.assertEqual(bench.parse_owned_checkpoint(log)["anon_kib"], 55000)
+        for bad in (log.replace("files=13", "files=12"), log + "\n" + log):
+            with self.assertRaises(RuntimeError):
+                bench.parse_owned_checkpoint(bad)
+        self.assertGreater(bench.process_memory(os.getpid())["VmRSS"], 0)
+        self.assertEqual(bench.process_memory(2**30), {})
 
     def test_numa_policy_marker(self):
         self.assertEqual(bench.parse_numa_policy("policy: default\n", "default"), "default")

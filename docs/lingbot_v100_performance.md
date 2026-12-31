@@ -1455,3 +1455,35 @@ Run A then B sequentially; repeat in reverse order if variability
 could explain the difference. Compare all stages, particularly
 first pass, steady passes and checkpoint loading. Interleaved
 memory can increase remote NUMA access to staging buffers.
+
+### Phase 26 measured result — no meaningful benefit
+
+Both 26A (default) and 26B (interleave) confirmed requested policies,
+all 138 transfers and exact decoded parity. DiT 32.019 vs 31.819 s,
+total 67.572 vs 68.577 s; Phase 23 65.406 s total. Peak driver
+26976 MiB in both. Interleave reduced system-wide NUMA hint faults
+3154842 to 194 and migrations 306068 to 11, but swap reads/writes
+remained 1366845/1391482 vs 1349925/1356053 pages. These are host-wide
+counters, not process attribution. Keep default memory policy.
+
+## Phase 27 — independently owned checkpoint tensors
+
+The base CPU loader uses safetensors mmap views and .to(dtype).
+When source and destination dtype match (e.g. sensitive FP32
+weights), .to may return the original mapped tensor. A retained
+view can keep its source shard mapping alive alongside anonymous
+converted FP16 tensors. Phase 26 peak RSS was 109.8/112.4 GiB
+despite only about 57 GiB of model weights; mapped pages are not
+all anonymous RAM, so RSS alone cannot establish swap pressure.
+
+Opt-in owned checkpoint mode uses the same safetensors key
+filters and dtype conversion with copy=True for every tensor;
+converted tensors still need only one destination allocation,
+while same-dtype tensors now own independent memory. No disk
+cache, model modifications, quantization, NUMA changes or changes
+to scoped 4x8 CPU workers and 32-thread restoration. May lower
+file-backed RSS and improve available host memory, but additional
+same-dtype copies could offset benefits. Capture post-conversion
+process RSS/anonymous/file/swap and one-second /proc process and
+host counters during the request. Compare Phase 23 and 26A
+timings, all 138 transfers and decoded anchor. No new memory cap.
