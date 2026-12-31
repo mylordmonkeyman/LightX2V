@@ -58,6 +58,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.profile_components = config.get("lingbot_profile_components", False)
         self.component_events = []
         self.profile_breakdown = config.get("lingbot_profile_breakdown", False)
+        self.profile_expert_breakdown = config.get("lingbot_profile_expert_breakdown", False)
+        if self.profile_expert_breakdown and not (self.profile_breakdown and config.get("lingbot_v100_native_shared_activation", False)):
+            raise ValueError("Detailed expert profiling requires Phase 43 with breakdown enabled")
         self.broadcast_modulation = config.get("lingbot_broadcast_modulation", False)
         self.probe_compact_modulation = config.get("lingbot_probe_compact_modulation", False)
         self.compact_modulation = config.get("lingbot_compact_modulation", False)
@@ -322,11 +325,15 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
     def _dense_mlp(self, weights, hidden_states, native_shared=False):
         gate = weights.gate_proj.apply(hidden_states)
         up = weights.up_proj.apply(hidden_states)
+        if native_shared and self.profile_expert_breakdown:
+            self._breakdown_boundary("shared_activation")
         if native_shared:
             activation = self.native_moe_activation(up, gate)
             self.native_shared_activation_calls += 1
         else:
             activation = F.silu(gate) * up
+        if native_shared and self.profile_expert_breakdown:
+            self._breakdown_boundary("shared_down")
         return weights.down_proj.apply(activation)
 
     def _group_limited_topk(self, scores_for_choice):
@@ -363,12 +370,18 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
     def _moe(self, weights, hidden_states):
         top_indices, top_scores = self._route(weights, hidden_states)
-        self._breakdown_boundary("routed_experts")
+        self._breakdown_boundary("expert_dispatch" if self.profile_expert_breakdown else "routed_experts")
         if self.native_moe_combine is None:
             output = weights.fused_moe.apply(hidden_states, top_indices, top_scores)
         else:
             output = weights.fused_moe.apply(
-                hidden_states, top_indices, top_scores, route_combine=self.native_moe_combine, expert_activation=self.native_moe_activation, route_dispatch=self.native_moe_dispatch
+                hidden_states,
+                top_indices,
+                top_scores,
+                route_combine=self.native_moe_combine,
+                expert_activation=self.native_moe_activation,
+                route_dispatch=self.native_moe_dispatch,
+                profile_boundary=self._breakdown_boundary if self.profile_expert_breakdown else None,
             )
             self.native_moe_combine_calls += 1
             if self.native_moe_combine_calls == 1:
@@ -377,7 +390,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             capture_routed_moe(self.moe_capture_path, weights.fused_moe, hidden_states, top_indices, top_scores, output)
             self.moe_captured = True
         if getattr(weights, "shared_experts", None) is not None:
-            self._breakdown_boundary("shared_experts")
+            self._breakdown_boundary("shared_projections" if self.profile_expert_breakdown else "shared_experts")
             output = output + self._dense_mlp(weights.shared_experts, hidden_states, native_shared=self.native_shared_activation)
         return output
 

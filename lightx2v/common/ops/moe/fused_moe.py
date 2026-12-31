@@ -920,6 +920,7 @@ class _TorchFusedMoE(FusedMoETemplate):
         route_combine=None,
         expert_activation=None,
         route_dispatch=None,
+        profile_boundary=None,
     ) -> torch.Tensor:
         if token_selected_experts.dtype not in {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}:
             raise TypeError(f"token_selected_experts must have an integer dtype, got {token_selected_experts.dtype}")
@@ -949,8 +950,12 @@ class _TorchFusedMoE(FusedMoETemplate):
                 raise ValueError("Native dispatch requires the 128-expert loop")
             permuted_input, permuted_to_expanded, permuted_experts, counts = route_dispatch(input, token_selected_experts)
         workload_stats.record_moe_routing(counts)
+        if profile_boundary is not None:
+            profile_boundary("expert_compute")
         expert_args = () if expert_activation is None else (expert_activation,)
         permuted_output = workload_stats.capture_compute(self._run_experts, permuted_input, permuted_experts, counts, *expert_args)
+        if profile_boundary is not None:
+            profile_boundary("expert_combine")
         if route_combine is not None:
             return route_combine(permuted_output, permuted_to_expanded, token_final_scales, output=result)
         expanded_output = torch.empty_like(permuted_output)

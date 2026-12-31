@@ -203,6 +203,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "40": "d5acaeac249437775a008b8b3a7d628fd7d6c15b",
         "41": "6b23929a2b24e59596b6bc890808194e726b774d",
         "42": "e153d74c2fc6c5f6eb6ba29692d72d407bab14a1",
+        "43": "8b8912ecd808eee68d43b501eb72a5f4607fbee2",
     }[control_phase]
     if (
         not previous
@@ -351,12 +352,18 @@ def gate_phase41(previous, identity, sample, mode, control_phase="41"):
         raise RuntimeError("Phase 41 router coverage mismatch")
 
 
-def gate_phase42(previous, identity, sample, mode):
-    gate_phase41(previous, identity, sample, mode, control_phase="42")
+def gate_phase42(previous, identity, sample, mode, control_phase="42"):
+    gate_phase41(previous, identity, sample, mode, control_phase=control_phase)
     if previous.get("native_moe_activation_lut_library_sha256") != identity["native_moe_activation_lut_library_sha256"]:
         raise RuntimeError("Phase 42 LUT library identity mismatch")
     if previous.get("native_moe_activation_lut_calls") != previous["native_moe_activation_calls"]:
         raise RuntimeError("Phase 42 LUT coverage mismatch")
+
+
+def gate_phase43(previous, identity, sample, mode):
+    gate_phase42(previous, identity, sample, mode, control_phase="43")
+    if previous.get("native_shared_activation_calls") != [48, 96, 144, 192]:
+        raise RuntimeError("Phase 43 shared expert activation coverage mismatch")
 
 
 def parse_native_shared_activation(log):
@@ -559,13 +566,16 @@ def parse_broadcast_modulation(log):
     return [dict(tokens=int(tokens), width=int(width), dtype=dtype, verify_s=float(seconds)) for tokens, width, dtype, seconds in rows]
 
 
-def parse_breakdown(log):
+def parse_breakdown(log, expert_detail=False):
     steps = [json.loads(line) for line in re.findall(r"LingBot breakdown profile: (.+)", log)]
     if len(steps) != 4:
         raise RuntimeError("Expected four breakdown profiles")
     totals = {}
     required = {"pre_attention_modulation", "qkv_projection", "qk_norm_rope", "attention_backend", "attention_out", "between_attention_ffn", "post_ffn_residual"}
     optional = {"router", "routed_experts", "shared_experts", "dense_ffn"}
+    if expert_detail:
+        required |= {"router", "expert_dispatch", "expert_compute", "expert_combine", "shared_projections", "shared_activation", "shared_down"}
+        optional = set()
     for step in steps:
         stages = step["stages"]
         if step["blocks"] != 48 or step["tokens"] != 20896 or not required <= stages.keys() or not stages.keys() <= required | optional:
@@ -573,7 +583,7 @@ def parse_breakdown(log):
         if any(stages[name]["calls"] != 48 for name in required):
             raise RuntimeError("Incomplete block breakdown")
         calls = {name: stages.get(name, {}).get("calls", 0) for name in optional}
-        if calls["router"] != calls["routed_experts"] or calls["router"] + calls["dense_ffn"] != 48 or calls["shared_experts"] > calls["router"]:
+        if not expert_detail and (calls["router"] != calls["routed_experts"] or calls["router"] + calls["dense_ffn"] != 48 or calls["shared_experts"] > calls["router"]):
             raise RuntimeError("Incomplete expert breakdown")
         for name, entry in stages.items():
             if not 0 < entry["calls"] <= 48 or not 0 <= entry["seconds"] < float("inf"):
@@ -756,7 +766,10 @@ def main():
     parser.add_argument("--native-router-groups", action="store_true", help="Phase 41: native correction, group scores and masking")
     parser.add_argument("--native-moe-activation-lut", action="store_true", help="Phase 42: exact PyTorch FP16 SiLU lookup table")
     parser.add_argument("--native-shared-activation", action="store_true", help="Phase 43: reuse the exact FP16 LUT for the shared expert")
+    parser.add_argument("--profile-current-breakdown", action="store_true", help="Phase 44: detailed Phase 43 compute-stream diagnostic")
     args = parser.parse_args()
+    if args.profile_current_breakdown and (not args.native_shared_activation or args.profile_breakdown or args.timing_only):
+        parser.error("Current breakdown requires Phase 43 in profiling mode")
     if args.native_shared_activation and not args.native_moe_activation_lut:
         parser.error("Native shared activation requires Phase 42")
     if args.native_moe_activation_lut and not args.native_router_groups:
@@ -1037,9 +1050,15 @@ def main():
                                                                     identity["workload"] = fingerprint(config, request)
                                                                     identity["native_moe_activation_lut_library_sha256"] = hashlib.sha256(lut_library.read_bytes()).hexdigest()
                                                                     if args.native_shared_activation:
-                                                                        gate_phase42(previous, identity, gpu, args.native_qk_rope_mode)
+                                                                        if not args.profile_current_breakdown:
+                                                                            gate_phase42(previous, identity, gpu, args.native_qk_rope_mode)
                                                                         config["lingbot_v100_native_shared_activation"] = True
                                                                         identity["workload"] = fingerprint(config, request)
+                                                                        if args.profile_current_breakdown:
+                                                                            gate_phase43(previous, identity, gpu, args.native_qk_rope_mode)
+                                                                            config["lingbot_profile_breakdown"] = True
+                                                                            config["lingbot_profile_expert_breakdown"] = True
+                                                                            identity["workload"] = fingerprint(config, request)
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -1065,7 +1084,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'43' if args.native_shared_activation else '42' if args.native_moe_activation_lut else '41' if args.native_router_groups else '40' if args.native_moe_dispatch else '39' if args.native_moe_activation else '38' if args.native_rms_full else '37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'44' if args.profile_current_breakdown else '43' if args.native_shared_activation else '42' if args.native_moe_activation_lut else '41' if args.native_router_groups else '40' if args.native_moe_dispatch else '39' if args.native_moe_activation else '38' if args.native_rms_full else '37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -1082,7 +1101,7 @@ def main():
         summary["control_driver_peak_used_mib"] = previous["driver_peak_used_mib"]
     if args.numa_policy:
         summary["numa_policy_requested"] = args.numa_policy
-    if args.profile_breakdown or args.probe_compact_modulation or args.probe_final_modulation:
+    if args.profile_breakdown or args.profile_current_breakdown or args.probe_compact_modulation or args.probe_final_modulation:
         summary["diagnostic_timing_not_comparable"] = True
     if capture_path is not None:
         summary[f"{capture_kind}_capture_path"] = str(capture_path)
@@ -1203,8 +1222,8 @@ def main():
             summary["final_modulation_probe"] = parse_final_modulation_probe(completed_log)
         if args.probe_compact_modulation:
             summary["compact_modulation_probe"] = parse_compact_modulation_probe(completed_log)
-        if args.profile_breakdown:
-            summary["breakdown"] = parse_breakdown(completed_log)
+        if args.profile_breakdown or args.profile_current_breakdown:
+            summary["breakdown"] = parse_breakdown(completed_log, expert_detail=args.profile_current_breakdown)
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
         if args.parallel_checkpoint:

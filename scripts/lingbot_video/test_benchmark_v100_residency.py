@@ -594,6 +594,35 @@ class ResidencyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bench.parse_breakdown(("LingBot breakdown profile: " + json.dumps(step) + "\n") * 4)
 
+    def test_current_breakdown(self):
+        stages = {
+            name: {"calls": 48, "seconds": 0.2}
+            for name in (
+                "pre_attention_modulation",
+                "qkv_projection",
+                "qk_norm_rope",
+                "attention_backend",
+                "attention_out",
+                "between_attention_ffn",
+                "post_ffn_residual",
+                "router",
+                "expert_dispatch",
+                "expert_compute",
+                "expert_combine",
+                "shared_projections",
+                "shared_activation",
+                "shared_down",
+            )
+        }
+        step = dict(tokens=20896, blocks=48, stages=stages)
+        line = "LingBot breakdown profile: " + json.dumps(step) + "\n"
+        self.assertEqual(bench.parse_breakdown(line * 4, expert_detail=True)["totals"]["expert_compute"], {"calls": 192, "seconds": 0.8})
+        with self.assertRaises(RuntimeError):
+            bench.parse_breakdown(line * 4)
+        stages.pop("shared_activation")
+        with self.assertRaises(RuntimeError):
+            bench.parse_breakdown(("LingBot breakdown profile: " + json.dumps(step) + "\n") * 4, expert_detail=True)
+
     def test_phase20_control(self):
         identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="test")
         gpu = {"uuid": "GPU-test", "total": 32768}
