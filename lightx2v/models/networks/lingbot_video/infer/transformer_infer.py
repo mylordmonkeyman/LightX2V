@@ -56,6 +56,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.component_events = []
         self.profile_breakdown = config.get("lingbot_profile_breakdown", False)
         self.broadcast_modulation = config.get("lingbot_broadcast_modulation", False)
+        self.probe_compact_modulation = config.get("lingbot_probe_compact_modulation", False)
         if self.broadcast_modulation and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("Broadcast modulation pilot requires reference CPU block offload")
         self.breakdown_events = []
@@ -352,6 +353,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 temb6.dtype,
                 perf_counter() - start,
             )
+            if self.probe_compact_modulation:
+                # A clone owns only one row; a slice would keep the full
+                # storage alive via both this view and pre_infer_out.
+                single_row = single_row.clone()
+                pre_infer_out.temb6 = single_row
+                logger.info("LingBot compact modulation storage: bytes={}", single_row.untyped_storage().nbytes())
             temb6 = single_row
         if self.config.get("cpu_offload", False):
             # The synchronous path remains the default; prefetch is opt-in.

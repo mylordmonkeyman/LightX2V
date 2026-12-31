@@ -1314,3 +1314,31 @@ is eliminated; per-block modulation temporaries should be substantially
 smaller. Different broadcast kernel geometry could change rounding;
 require the exact decoded anchor before accepting. Compare against
 Phase 19B, not Phase 20 diagnostic. No added GPU free-memory threshold.
+
+### Phase 21 measured result — accepted
+
+Archive `performance-phase21-r18-profile-20261231-024725.zip`.
+Exact RGB24 anchor. DiT 30.842 s vs 32.138 s Phase 19B, pipeline
+41.234 s vs 42.659 s. Loading varied (21.177 vs 18.233 s),
+total 67.051 vs 65.581 s. Peak driver use 28276 vs 29836 MiB
+(-1560 MiB). Actual FP32 row equality passed all four steps,
+verification total 0.343 s.
+
+## Phase 22 — compact timestep projection shape probe
+
+Keep Phase 21 reference projection and full-row equality check.
+On each real timestep compare first-row outputs from the actual
+time-modulation operator with 1/8/16/32/64/128/256/512/1024 input
+rows (including SiLU at that smaller input shape) to the original
+20896-row output. Record exact matches for every timestep and
+their intersection. Do not substitute probe outputs. After the
+existing full-row verification clone the reference first row,
+replace pre-infer output's temb6 with that clone, and use it in
+all blocks. This releases the expanded tensor's live allocation
+before block execution; the allocator can retain reserved memory.
+Keep post-infer temb_input unchanged. Require real four-step
+coverage, 49152-byte FP32 compact storage, accepted Phase 21
+control and exact video anchor. Diagnostic timing is not comparable
+to speed controls. No new VRAM limit. Subsequent speed pilot can
+use a matching compact GEMM shape on every timestep, with full
+video parity checked again.

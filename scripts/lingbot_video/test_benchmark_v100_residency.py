@@ -202,6 +202,18 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_compact_modulation_probe(self):
+        results = {str(rows): rows >= 64 for rows in (1, 8, 16, 32, 64, 128, 256, 512, 1024)}
+
+        def marker(values):
+            return "LingBot compact modulation probe: " + json.dumps(values) + "\nLingBot compact modulation storage: bytes=49152\n"
+
+        log = marker(results) * 3 + marker(dict(results, **{"64": False}))
+        self.assertEqual(bench.parse_compact_modulation_probe(log)["exact_rows_all_steps"], [128, 256, 512, 1024])
+        for bad in (marker(results) * 3, log.replace("49152", "49153"), log.replace('"16": false', '"16": 0')):
+            with self.assertRaises(RuntimeError):
+                bench.parse_compact_modulation_probe(bad)
+
     def test_broadcast_modulation(self):
         marker = "LingBot broadcast modulation active: tokens=20896, width=12288, dtype=torch.float32, verify_s=0.020000\n"
         self.assertEqual(bench.parse_broadcast_modulation(marker * 4), [dict(tokens=20896, width=12288, dtype="float32", verify_s=0.02)] * 4)

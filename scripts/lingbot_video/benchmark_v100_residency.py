@@ -185,6 +185,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "17a": "89fea0a73d4985795965720050e60c3b16baabbd",
         "18": "c772ddd659fac3009b0b8da5ea048535d7f365cb",
         "19b": "0d3fe9e50a45833bb31b4332503463624a8763a1",
+        "21": "500be06c0fafa3990c6aa28d847cf898be964958",
     }[control_phase]
     if (
         not previous
@@ -200,6 +201,18 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
             raise RuntimeError(f"Control run mismatch: {key}")
     if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
         raise RuntimeError("Control run used another GPU")
+
+
+def parse_compact_modulation_probe(log):
+    steps = [json.loads(line) for line in re.findall(r"LingBot compact modulation probe: (.+)", log)]
+    storage = [int(value) for value in re.findall(r"LingBot compact modulation storage: bytes=(\d+)", log)]
+    candidates = {str(rows) for rows in (1, 8, 16, 32, 64, 128, 256, 512, 1024)}
+    if len(steps) != 4 or storage != [49152] * 4:
+        raise RuntimeError("Expected four compact modulation probes and FP32 single-row storage")
+    if any(set(step) != candidates or any(type(value) is not bool for value in step.values()) for step in steps):
+        raise RuntimeError("Incomplete compact modulation shape probe")
+    exact_rows = sorted(int(rows) for rows in candidates if all(step[rows] for step in steps))
+    return dict(steps=steps, exact_rows_all_steps=exact_rows, storage_bytes=storage)
 
 
 def parse_broadcast_modulation(log):
@@ -382,7 +395,10 @@ def main():
     parser.add_argument("--parallel-checkpoint", action="store_true", help="Phase 19B scoped four-shard parallel checkpoint loading with eight intra-op threads")
     parser.add_argument("--profile-breakdown", action="store_true", help="Phase 20 diagnostic: fine-grained compute-stream intervals")
     parser.add_argument("--broadcast-modulation", action="store_true", help="Phase 21: verify timestep rows and broadcast one row in every block")
+    parser.add_argument("--probe-compact-modulation", action="store_true", help="Phase 22 diagnostic: compare smaller projection shapes and release expanded storage")
     args = parser.parse_args()
+    if args.probe_compact_modulation and not args.broadcast_modulation:
+        parser.error("Compact modulation probe requires Phase 21 broadcast modulation")
     if args.broadcast_modulation and (not args.parallel_checkpoint or args.profile_breakdown):
         parser.error("Broadcast modulation requires the Phase 19B control without diagnostic breakdown")
     if args.profile_breakdown and not args.parallel_checkpoint:
@@ -467,9 +483,14 @@ def main():
             config["lingbot_parallel_checkpoint"] = True
             identity["workload"] = fingerprint(config, request)
             if args.profile_breakdown or args.broadcast_modulation:
-                gate_double_host(previous, identity, gpu, control_phase="19b")
+                if not args.probe_compact_modulation:
+                    gate_double_host(previous, identity, gpu, control_phase="19b")
                 config["lingbot_profile_breakdown" if args.profile_breakdown else "lingbot_broadcast_modulation"] = True
                 identity["workload"] = fingerprint(config, request)
+                if args.probe_compact_modulation:
+                    gate_double_host(previous, identity, gpu, control_phase="21")
+                    config["lingbot_probe_compact_modulation"] = True
+                    identity["workload"] = fingerprint(config, request)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
         if args.text_one_way:
@@ -487,7 +508,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -502,7 +523,7 @@ def main():
         summary["control_commit"] = previous["commit"]
         summary["control_timings_s"] = previous["timings_s"]
         summary["control_driver_peak_used_mib"] = previous["driver_peak_used_mib"]
-    if args.profile_breakdown:
+    if args.profile_breakdown or args.probe_compact_modulation:
         summary["diagnostic_timing_not_comparable"] = True
     if capture_path is not None:
         summary[f"{capture_kind}_capture_path"] = str(capture_path)
@@ -564,6 +585,8 @@ def main():
         summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
         if args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
+        if args.probe_compact_modulation:
+            summary["compact_modulation_probe"] = parse_compact_modulation_probe(completed_log)
         if args.profile_breakdown:
             summary["breakdown"] = parse_breakdown(completed_log)
         if args.trim_vae_cache:

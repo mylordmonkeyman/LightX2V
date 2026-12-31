@@ -1,7 +1,9 @@
+import json
 import math
 
 import torch
 import torch.nn.functional as F
+from loguru import logger
 
 from lightx2v.models.networks.lingbot_video.infer.module_io import LingBotVideoPreInferOutput
 from lightx2v.models.networks.lingbot_video.infer.utils import (
@@ -15,6 +17,9 @@ from lightx2v.utils.envs import GET_DTYPE
 class LingBotVideoPreInfer:
     def __init__(self, config):
         self.config = config
+        self.probe_compact_modulation = config.get("lingbot_probe_compact_modulation", False)
+        if self.probe_compact_modulation and not config.get("lingbot_broadcast_modulation", False):
+            raise ValueError("Compact modulation probe requires broadcast modulation")
         self.patch_size = tuple(config.get("patch_size", (1, 2, 2)))
         self.freq_dim = int(config.get("freq_dim", 256))
         self.rope = LingBotVideoRotaryEmbedding(
@@ -68,6 +73,18 @@ class LingBotVideoPreInfer:
         t_emb = weights.time_linear_2.apply(F.silu(weights.time_linear_1.apply(timestep_proj.float())))
         temb_input = t_emb.expand(hidden_states.shape[0], -1).contiguous()
         temb6 = weights.time_modulation.apply(F.silu(temb_input.float()))
+        if self.probe_compact_modulation:
+            # Probe actual timestep data and the production weight/operator.
+            # Only row zero will be needed by a later compact implementation.
+            # Keep the original full-shape projection for this diagnostic.
+            results = {}
+            for rows in (1, 8, 16, 32, 64, 128, 256, 512, 1024):
+                if rows > temb_input.shape[0]:
+                    continue
+                candidate = weights.time_modulation.apply(F.silu(temb_input[:rows].float()))
+                results[str(rows)] = candidate.dtype == temb6.dtype and torch.equal(candidate[:1], temb6[:1])
+                del candidate
+            logger.info("LingBot compact modulation probe: {}", json.dumps(results))
 
         return LingBotVideoPreInferOutput(
             hidden_states=hidden_states,
