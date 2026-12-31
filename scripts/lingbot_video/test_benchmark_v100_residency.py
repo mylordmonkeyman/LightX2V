@@ -11,6 +11,42 @@ import benchmark_v100_residency as bench
 
 
 class ResidencyTests(unittest.TestCase):
+    def test_attention_metadata_bypass(self):
+        marker = "LingBot skipped attention metadata cumulative calls: {}\n"
+        log = "".join(marker.format(n) for n in (48, 96, 144, 192))
+        self.assertEqual(bench.parse_attention_metadata(log), [48, 96, 144, 192])
+        for bad in (log.replace("144", "143"), log + marker.format(240), ""):
+            with self.assertRaises(RuntimeError):
+                bench.parse_attention_metadata(bad)
+
+    def test_phase32_metadata_control(self):
+        identity = dict(
+            workload="test",
+            timing_only=False,
+            cpu_affinity=[0],
+            boot_id="test",
+            native_combine_library_sha256="combine",
+            native_modulation_library_sha256="mod",
+            native_rms_modulation_library_sha256="rms",
+            native_rms_square_library_sha256="square",
+        )
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            accepted=True,
+            resident_blocks=18,
+            decoded_sha256=bench.ANCHOR,
+            commit="ef3e41e09226bf9d89c0f81b419a7d621f972d15",
+            gpu_uuid=gpu["uuid"],
+            gpu_total_mib=gpu["total"],
+            native_rms_square_calls=[192, 384, 576, 768],
+            native_rms_modulation_calls=[192, 384, 576, 768],
+        )
+        bench.gate_attention_metadata(previous, identity, gpu)
+        for change in ({"native_rms_square_library_sha256": "other"}, {"native_rms_modulation_calls": [768]}, {"native_rms_square_calls": []}, {"workload": "wrong"}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_attention_metadata(dict(previous, **change), identity, gpu)
+
     def test_frozen_config(self):
         config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_performance.json").read_text())
         config["lingbot_vae_fp16_conv3d"] = True

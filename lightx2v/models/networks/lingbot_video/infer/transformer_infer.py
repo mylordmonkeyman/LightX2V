@@ -138,6 +138,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             if not callable(self.external_attention):
                 raise TypeError("External LingBot attention adapter must be callable")
             logger.info("LingBot external dense attention adapter: {}", spec)
+        self.skip_attention_metadata = config.get("lingbot_skip_attention_metadata", False)
+        self.skipped_attention_metadata_calls = 0
+        if self.skip_attention_metadata and (self.attention_layout != "external" or self.native_rms_modulation is None):
+            raise ValueError("Attention metadata bypass requires external dense attention and native RMS modulation")
 
     def _select_default_attention(self):
         """Prefer the vendored eager 1CatRT adapter on the tested V100 path."""
@@ -216,7 +220,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         )
         self._breakdown_boundary("attention_backend")
         seq_len = q.shape[0]
-        cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=q.device)
+        # Only the native backend consumes this CUDA tensor. Avoid the
+        # pageable CPU-to-CUDA metadata copy on the external dense path.
+        if self.skip_attention_metadata:
+            self.skipped_attention_metadata_calls += 1
+        else:
+            cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=q.device)
         if self.attention_layout == "native":
             hidden_states = weights.attn.calculate.apply(
                 q=q,
@@ -517,6 +526,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block
+            if self.skip_attention_metadata:
+                logger.info("LingBot skipped attention metadata cumulative calls: {}", self.skipped_attention_metadata_calls)
             if self.native_rms_modulation is not None:
                 logger.info("LingBot native SM70 RMS modulation cumulative calls: {}", self.native_rms_modulation.calls)
                 if self.native_rms_modulation.square_call is not None:
