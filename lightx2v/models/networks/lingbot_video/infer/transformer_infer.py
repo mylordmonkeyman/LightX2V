@@ -95,12 +95,20 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
             self.native_moe_combine = NativeCombine()
         self.native_moe_activation = None
+        self.native_moe_activation_lut = config.get("lingbot_v100_native_moe_activation_lut", False)
+        if self.native_moe_activation_lut and not (config.get("lingbot_v100_native_moe_activation", False) and config.get("lingbot_v100_native_router_groups", False)):
+            raise ValueError("Native LUT activation requires Phase 41")
         if config.get("lingbot_v100_native_moe_activation", False):
             if self.native_moe_combine is None or not config.get("lingbot_v100_native_rms_full", False):
                 raise ValueError("Native expert activation requires Phase 38 reference inference")
-            from lightx2v.models.networks.lingbot_video.infer.v100_moe_activation import NativeMoEActivation
+            if self.native_moe_activation_lut:
+                from lightx2v.models.networks.lingbot_video.infer.v100_moe_activation_lut import NativeMoELUTActivation
 
-            self.native_moe_activation = NativeMoEActivation()
+                self.native_moe_activation = NativeMoELUTActivation()
+            else:
+                from lightx2v.models.networks.lingbot_video.infer.v100_moe_activation import NativeMoEActivation
+
+                self.native_moe_activation = NativeMoEActivation()
         self.native_moe_dispatch = None
         if config.get("lingbot_v100_native_moe_dispatch", False):
             if self.native_moe_activation is None or self.num_experts != 128:
@@ -601,6 +609,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 logger.info("LingBot native SM70 weighted combine cumulative calls: {}", self.native_moe_combine_calls)
             if self.native_moe_activation is not None:
                 logger.info("LingBot native SM70 expert activation cumulative calls: {}", self.native_moe_activation.calls)
+                if self.native_moe_activation_lut:
+                    logger.info("LingBot native SM70 LUT activation cumulative calls: {}", self.native_moe_activation.calls)
             if self.native_moe_dispatch is not None:
                 logger.info("LingBot native SM70 expert dispatch cumulative calls: {}", self.native_moe_dispatch.calls)
             if self.native_router_groups is not None:

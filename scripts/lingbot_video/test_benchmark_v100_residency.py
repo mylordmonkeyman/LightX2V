@@ -11,6 +11,15 @@ import benchmark_v100_residency as bench
 
 
 class ResidencyTests(unittest.TestCase):
+    def test_native_moe_activation_lut(self):
+        log = "".join(
+            f"LingBot native SM70 weighted combine cumulative calls: {n}\nLingBot native SM70 expert activation cumulative calls: {n * 128}\nLingBot native SM70 LUT activation cumulative calls: {n * 128}\n"
+            for n in (48, 96, 144, 192)
+        )
+        self.assertEqual(bench.parse_native_moe_activation_lut(log), [6144, 12288, 18432, 24576])
+        with self.assertRaises(RuntimeError):
+            bench.parse_native_moe_activation_lut(log.replace("LUT activation cumulative calls: 12288", "LUT activation cumulative calls: 12287"))
+
     def test_native_router_groups(self):
         log = "".join(f"LingBot native SM70 router groups cumulative calls: {n}\n" for n in (48, 96, 144, 192))
         self.assertEqual(bench.parse_native_router_groups(log), [48, 96, 144, 192])
