@@ -107,7 +107,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise ValueError("Native RMS modulation requires the Phase 30 SM70 modulation path")
             from lightx2v.models.networks.lingbot_video.infer.v100_rms_modulation import NativeRMSModulation
 
-            self.native_rms_modulation = NativeRMSModulation(fused_square=config.get("lingbot_v100_native_rms_square", False))
+            self.native_rms_modulation = NativeRMSModulation(fused_square=config.get("lingbot_v100_native_rms_square", False), fused_variance=config.get("lingbot_v100_native_rms_variance", False))
         elif config.get("lingbot_v100_native_rms_square", False):
             raise ValueError("Native RMS square requires native RMS modulation")
         self.external_attention = None
@@ -151,7 +151,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise ValueError("Native Q/K norm requires Phase 32 SM70 reference with interleaved complex RoPE")
             from lightx2v.models.networks.lingbot_video.infer.v100_qk_norm import NativeQKNorm
 
-            self.native_qk_norm = NativeQKNorm(rope_mode=config.get("lingbot_v100_native_qk_rope_mode"))
+            self.native_qk_norm = NativeQKNorm(rope_mode=config.get("lingbot_v100_native_qk_rope_mode"), fused_variance=config.get("lingbot_v100_native_rms_variance", False))
         self.skip_attention_metadata = config.get("lingbot_skip_attention_metadata", False)
         self.skipped_attention_metadata_calls = 0
         if self.skip_attention_metadata and (self.attention_layout != "external" or self.native_rms_modulation is None):
@@ -545,12 +545,16 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     del block
             if self.native_qk_norm is not None:
                 logger.info("LingBot native SM70 Q/K norm cumulative calls: {}", self.native_qk_norm.calls)
+                if self.native_qk_norm.variance is not None:
+                    logger.info("LingBot native SM70 Q/K variance cumulative calls: {}", self.native_qk_norm.variance.calls)
                 if self.native_qk_norm.rope_call is not None:
                     logger.info("LingBot native SM70 Q/K RoPE cumulative calls: {}, mode={}", self.native_qk_norm.rope_calls, self.native_qk_norm.rope_mode)
             if self.skip_attention_metadata:
                 logger.info("LingBot skipped attention metadata cumulative calls: {}", self.skipped_attention_metadata_calls)
             if self.native_rms_modulation is not None:
                 logger.info("LingBot native SM70 RMS modulation cumulative calls: {}", self.native_rms_modulation.calls)
+                if self.native_rms_modulation.variance is not None:
+                    logger.info("LingBot native SM70 modulation variance cumulative calls: {}", self.native_rms_modulation.variance.calls)
                 if self.native_rms_modulation.square_call is not None:
                     logger.info("LingBot native SM70 RMS square cumulative calls: {}", self.native_rms_modulation.square_calls)
             elif self.native_modulation is not None:

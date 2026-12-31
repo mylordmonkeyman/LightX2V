@@ -11,6 +11,49 @@ import benchmark_v100_residency as bench
 
 
 class ResidencyTests(unittest.TestCase):
+    def test_native_variance(self):
+        log = "".join(
+            f"LingBot native SM70 modulation variance cumulative calls: {n}\nLingBot native SM70 Q/K variance cumulative calls: {n // 2}\nLingBot native SM70 RMS square cumulative calls: 0\n"
+            for n in (192, 384, 576, 768)
+        )
+        self.assertEqual(bench.parse_native_variance(log)["Q/K"], [96, 192, 288, 384])
+        for bad in ("", log.replace("calls: 288", "calls: 289"), log.replace("square cumulative calls: 0", "square cumulative calls: 1", 1)):
+            with self.assertRaises(RuntimeError):
+                bench.parse_native_variance(bad)
+
+    def test_phase35_variance_control(self):
+        identity = dict(
+            workload="test",
+            timing_only=False,
+            cpu_affinity=[0],
+            boot_id="test",
+            native_combine_library_sha256="combine",
+            native_modulation_library_sha256="mod",
+            native_rms_modulation_library_sha256="rms",
+            native_rms_square_library_sha256="square",
+            native_qk_norm_library_sha256="qk",
+            native_qk_rope_library_sha256="rope",
+        )
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            accepted=True,
+            resident_blocks=18,
+            decoded_sha256=bench.ANCHOR,
+            commit="048323c272344154ae3bb99101013ea5ee4b245f",
+            gpu_uuid=gpu["uuid"],
+            gpu_total_mib=gpu["total"],
+            native_rms_square_calls=[192, 384, 576, 768],
+            native_rms_modulation_calls=[192, 384, 576, 768],
+            native_qk_norm_calls=[96, 192, 288, 384],
+            native_qk_rope_calls=[96, 192, 288, 384],
+            native_qk_rope_mode=4,
+        )
+        bench.gate_phase35(previous, identity, gpu, 4)
+        for change in ({"native_qk_rope_library_sha256": "other"}, {"native_qk_rope_mode": 1}, {"native_qk_rope_calls": [384]}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_phase35(dict(previous, **change), identity, gpu, 4)
+
     def test_native_qk_rope(self):
         marker = "LingBot native SM70 Q/K RoPE cumulative calls: {}, mode=0\n"
         log = "".join(marker.format(n) for n in (96, 192, 288, 384))

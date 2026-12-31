@@ -12,7 +12,7 @@ ROPE_LIBRARY = Path(__file__).with_name("libv100_qk_rope.so")
 
 
 class NativeQKNorm:
-    def __init__(self, rope_mode=None):
+    def __init__(self, rope_mode=None, fused_variance=False):
         self.lib = ct.CDLL(str(LIBRARY.resolve()))
         self.call = self.lib.lingbot_v100_qk_norm
         self.call.argtypes = [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p]
@@ -22,6 +22,11 @@ class NativeQKNorm:
         self.square_call.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_void_p]
         self.square_call.restype = ct.c_int
         self.calls = 0
+        self.variance = None
+        if fused_variance:
+            from lightx2v.models.networks.lingbot_video.infer.v100_rms_variance import NativeRMSVariance
+
+            self.variance = NativeRMSVariance()
         self.rope_calls = 0
         self.rope_mode = rope_mode
         self.rope_call = None
@@ -45,13 +50,18 @@ class NativeQKNorm:
         if torch.cuda.current_device() != x.device.index:
             raise ValueError("Native Q/K tensors must be on current CUDA device")
         stream = torch.cuda.current_stream(x.device).cuda_stream
-        # Same contiguous 2048 values per token as the Phase 32 square kernel.
-        # The reduction must still be performed over the original 128-wide heads.
-        squared = torch.empty_like(x, dtype=torch.float32)
-        status = self.square_call(x.data_ptr(), squared.data_ptr(), x.shape[0], stream)
-        if status:
-            raise RuntimeError(f"Native Q/K square CUDA launch error {status}")
-        inverse = torch.rsqrt(squared.mean(-1, keepdim=True) + norm.eps)
+        if self.variance is not None:
+            variance = self.variance.mean_square(x)
+        else:
+            # Same contiguous 2048 values per token as Phase 32,
+            # but the mean must reduce the original 128-wide heads.
+            squared = torch.empty_like(x, dtype=torch.float32)
+            status = self.square_call(x.data_ptr(), squared.data_ptr(), x.shape[0], stream)
+            if status:
+                raise RuntimeError(f"Native Q/K square CUDA launch error {status}")
+            variance = squared.mean(-1, keepdim=True)
+            del squared
+        inverse = torch.rsqrt(variance + norm.eps)
         return weight, inverse, stream
 
     def normalized_float(self, norm, x):

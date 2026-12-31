@@ -10,7 +10,7 @@ SQUARE_LIBRARY = Path(__file__).with_name("libv100_rms_square.so")
 
 
 class NativeRMSModulation:
-    def __init__(self, fused_square=False):
+    def __init__(self, fused_square=False, fused_variance=False):
         self.lib = ct.CDLL(str(LIBRARY.resolve()))
         self.call = self.lib.lingbot_v100_rms_modulation
         self.call.argtypes = [ct.c_void_p] * 6 + [ct.c_int, ct.c_int, ct.c_void_p]
@@ -18,6 +18,13 @@ class NativeRMSModulation:
         self.calls = 0
         self.square_call = None
         self.square_calls = 0
+        self.variance = None
+        if fused_variance:
+            if not fused_square:
+                raise ValueError("Native variance requires Phase 32 fused square")
+            from lightx2v.models.networks.lingbot_video.infer.v100_rms_variance import NativeRMSVariance
+
+            self.variance = NativeRMSVariance()
         if fused_square:
             self.square_lib = ct.CDLL(str(SQUARE_LIBRARY.resolve()))
             self.square_call = self.square_lib.lingbot_v100_rms_square
@@ -67,8 +74,12 @@ class NativeRMSModulation:
                 raise ValueError("Unexpected RMS modulation tensor dtype, layout or alignment")
         if torch.cuda.current_device() != input_tensor.device.index:
             raise ValueError("RMS modulation tensors must be on current CUDA device")
-        # Keep the original reduction and rsqrt expression unchanged.
-        variance = self.squared_fp32(input_tensor).mean(-1, keepdim=True)
+        # Preserve the original epsilon and rsqrt; use the exact-order
+        # native variance only for the validated contiguous row geometry.
+        if self.variance is not None and input_tensor.shape[0] >= 16:
+            variance = self.variance.mean_square(input_tensor)
+        else:
+            variance = self.squared_fp32(input_tensor).mean(-1, keepdim=True)
         inv_rms = torch.rsqrt(variance + norm_weight.eps)
         output = torch.empty_like(input_tensor)
         status = self.call(
