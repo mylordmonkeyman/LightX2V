@@ -1,4 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+from resource import RUSAGE_SELF, getrusage
+from time import perf_counter
+
 import torch
+from lightx2v_platform.base.global_var import AI_DEVICE
 from loguru import logger
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
@@ -8,7 +13,6 @@ from lightx2v.models.networks.lingbot_video.infer.transformer_infer import LingB
 from lightx2v.models.networks.lingbot_video.weights.post_weights import LingBotVideoPostWeights
 from lightx2v.models.networks.lingbot_video.weights.pre_weights import LingBotVideoPreWeights
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoTransformerWeights
-from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class LingBotVideoTransformerModel(BaseTransformerModel):
@@ -63,6 +67,46 @@ class LingBotVideoTransformerModel(BaseTransformerModel):
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
+
+    def _load_ckpt(self, unified_dtype, sensitive_layer):
+        if not self.config.get("lingbot_parallel_checkpoint", False):
+            return super()._load_ckpt(unified_dtype, sensitive_layer)
+        if (
+            not self.cpu_offload
+            or not self.config.get("lingbot_video_reference_offload", False)
+            or self.device.type != "cpu"
+            or self.use_tp
+            or self._checkpoint_metadata is not None
+            or torch.get_num_threads() != 8
+        ):
+            raise ValueError("Parallel LingBot checkpoint requires private CPU reference loading with eight intra-op threads (OMP_NUM_THREADS=8 MKL_NUM_THREADS=8)")
+        files = self._checkpoint_files(self._checkpoint_path(quantized=False))
+        if not files or any(not path.endswith(".safetensors") for path in files):
+            raise ValueError("Parallel LingBot checkpoint requires safetensors shards")
+
+        def load(path):
+            if torch.get_num_threads() != 8:
+                raise RuntimeError("Unexpected worker intra-op thread count")
+            logger.info("Loading weights from {}", path)
+            return self._load_safetensor_to_dict(path, unified_dtype, sensitive_layer)
+
+        start = perf_counter()
+        weight_dict = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            # Consume in original serial file order, independent of scheduling.
+            # Only four shards can be actively loaded at once.
+            for weights in pool.map(load, files):
+                overlap = weight_dict.keys() & weights.keys()
+                if overlap:
+                    raise ValueError(f"Duplicate checkpoint keys: {sorted(overlap)[:5]}")
+                weight_dict.update(weights)
+        logger.info(
+            "LingBot parallel checkpoint active: files={}, workers=4, threads=8, seconds={:.6f}, peak_rss_MiB={:.3f}",
+            len(files),
+            perf_counter() - start,
+            getrusage(RUSAGE_SELF).ru_maxrss / 1024,
+        )
+        return weight_dict
 
     def _apply_weights(self, weight_dict=None):
         if not self.cpu_offload:

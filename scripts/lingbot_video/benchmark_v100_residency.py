@@ -183,6 +183,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "15f": "4a4b9fc26f7b477b2933921f5c91cd98eda989b0",
         "16a": "b834a17c35d906c3b2dd7251f78d08e57fd1ee5c",
         "17a": "89fea0a73d4985795965720050e60c3b16baabbd",
+        "18": "c772ddd659fac3009b0b8da5ea048535d7f365cb",
     }[control_phase]
     if (
         not previous
@@ -233,7 +234,7 @@ def stage_times(log):
     return result
 
 
-def validate_log(log, count, timing_only, packed=False, native_combine=False, double_host=False, text_one_way=False, vae_one_way=False):
+def validate_log(log, count, timing_only, packed=False, native_combine=False, double_host=False, text_one_way=False, vae_one_way=False, parallel_checkpoint=False):
     if "eager 1CatRT (vendored kernel)" not in log or "LingBot VAE mixed precision: FP16 decoder Conv3d" not in log:
         raise RuntimeError("Expected vendored attention and mixed VAE not confirmed")
     if f"LingBot reference residency: count={count}," not in log:
@@ -253,6 +254,8 @@ def validate_log(log, count, timing_only, packed=False, native_combine=False, do
         raise RuntimeError("Expected one-way Qwen3VL text encoder exactly once")
     if vae_one_way and log.count("LingBot one-way VAE decode active:") != 1:
         raise RuntimeError("Expected one-way VAE decode exactly once")
+    if parallel_checkpoint and log.count("LingBot parallel checkpoint active:") != 1:
+        raise RuntimeError("Expected parallel checkpoint loader exactly once")
     times = stage_times(log)
     if len(times.get("infer_main", [])) != 4 or any(len(times.get(key, [])) != 1 for key in ("Run DiT", "Run VAE Decoder", "Total Cost")):
         raise RuntimeError("Missing or unexpected stage timings")
@@ -333,7 +336,10 @@ def main():
     parser.add_argument("--capture-qkv", action="store_true", help="Phase 16B one-shot actual QKV projection replay capture")
     parser.add_argument("--text-one-way", action="store_true", help="Phase 17A full video pilot of one-way Qwen3VL text encoding")
     parser.add_argument("--vae-one-way", action="store_true", help="Phase 18 decoder-only one-way VAE transfer")
+    parser.add_argument("--parallel-checkpoint", action="store_true", help="Phase 19A four-shard parallel checkpoint loading with eight intra-op threads")
     args = parser.parse_args()
+    if args.parallel_checkpoint and not args.vae_one_way:
+        parser.error("Parallel checkpoint pilot requires validated Phase 18 configuration")
     if args.vae_one_way and not args.text_one_way:
         parser.error("One-way VAE pilot requires validated Phase 17A one-way text configuration")
     if args.text_one_way and (not args.double_host or args.capture_qkv or args.capture_moe):
@@ -355,6 +361,8 @@ def main():
 
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
     os.environ.pop("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", None)
+    if args.parallel_checkpoint:
+        os.environ.update(OMP_NUM_THREADS="8", MKL_NUM_THREADS="8")
     commit = command("git", "-C", str(ROOT), "rev-parse", "HEAD")
     changes = command("git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no")
     if changes:
@@ -400,9 +408,14 @@ def main():
     if args.vae_one_way:
         config["lingbot_qwen_one_way_text"] = True
         identity["workload"] = fingerprint(config, request)
-        gate_double_host(previous, identity, gpu, control_phase="17a")
+        if not args.parallel_checkpoint:
+            gate_double_host(previous, identity, gpu, control_phase="17a")
         config["lingbot_vae_one_way_decode"] = True
         identity["workload"] = fingerprint(config, request)
+        if args.parallel_checkpoint:
+            gate_double_host(previous, identity, gpu, control_phase="18")
+            config["lingbot_parallel_checkpoint"] = True
+            identity["workload"] = fingerprint(config, request)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
         if args.text_one_way:
@@ -420,7 +433,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'19a' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -492,9 +505,15 @@ def main():
         samples = supervised_run(cli, log_file, out / "telemetry.jsonl", before_run)
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
-        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way))
+        summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
+        if args.parallel_checkpoint:
+            match = re.search(r"LingBot parallel checkpoint active: files=(\d+), workers=4, threads=8, seconds=([0-9.]+), peak_rss_MiB=([0-9.]+)", completed_log)
+            if match is None or int(match[1]) != 13:
+                raise RuntimeError("Expected all thirteen parallel checkpoint shards and timing")
+            summary["parallel_checkpoint"] = dict(files=int(match[1]), workers=4, threads=8, seconds=float(match[2]), peak_rss_mib=float(match[3]))
+            summary["cpu_thread_env"] = {"OMP_NUM_THREADS": "8", "MKL_NUM_THREADS": "8"}
         if args.vae_one_way:
             match = re.search(r"LingBot one-way VAE decode active: uploaded_MiB=([0-9.]+), upload_s=([0-9.]+), decode_s=([0-9.]+), release_s=([0-9.]+)", completed_log)
             if match is None:

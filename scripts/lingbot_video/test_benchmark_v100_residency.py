@@ -128,6 +128,10 @@ class ResidencyTests(unittest.TestCase):
         bench.gate_double_host(qkv_control, identity, gpu, control_phase="16a")
         text_control = dict(qkv_control, commit="89fea0a73d4985795965720050e60c3b16baabbd")
         bench.gate_double_host(text_control, identity, gpu, control_phase="17a")
+        vae_control = dict(text_control, commit="c772ddd659fac3009b0b8da5ea048535d7f365cb")
+        bench.gate_double_host(vae_control, identity, gpu, control_phase="18")
+        with self.assertRaises(RuntimeError):
+            bench.gate_double_host(text_control, identity, gpu, control_phase="18")
         with self.assertRaises(RuntimeError):
             bench.gate_double_host(qkv_control, identity, gpu, control_phase="17a")
         with self.assertRaises(RuntimeError):
@@ -174,6 +178,12 @@ class ResidencyTests(unittest.TestCase):
         bench.validate_log(double_log + marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True)
         vae_marker = "LingBot one-way VAE decode active: uploaded_MiB=100, upload_s=0.1, decode_s=1.0, release_s=0.001\n"
         bench.validate_log(double_log + marker + vae_marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True)
+        checkpoint_marker = "LingBot parallel checkpoint active: files=13, workers=4, threads=8, seconds=4.0, peak_rss_MiB=60000\n"
+        bench.validate_log(
+            double_log + marker + vae_marker + checkpoint_marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True, parallel_checkpoint=True
+        )
+        with self.assertRaisesRegex(RuntimeError, "parallel checkpoint"):
+            bench.validate_log(double_log + marker + vae_marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True, parallel_checkpoint=True)
         with self.assertRaisesRegex(RuntimeError, "one-way VAE"):
             bench.validate_log(double_log + marker, 14, False, packed=True, native_combine=True, double_host=True, text_one_way=True, vae_one_way=True)
         for bad_text_log in (double_log, double_log + marker * 2):

@@ -1185,3 +1185,43 @@ Only adopt a winning configuration in full video tests after review.
 ```bash
 python scripts/lingbot_video/benchmark_v100_checkpoint.py
 ```
+
+### Phase 19 measured result (2026-12-31 UTC)
+
+Accepted all seven real four-shard replays, 309 tensors, 19,998,771,712
+converted bytes; identical SHA-256 17627f6eedabfcad5eb47376f42b477f08fc50110394321bc093b526fb21c6a9.
+Source 171 BF16 and 138 F32 tensors. Times:
+
+| Mode | seconds |
+| --- | ---: |
+| Default serial first (32 threads) | 3.328 |
+| Serial 8 | 3.567 |
+| 2x8 | 1.802 |
+| 4x4 | 1.803 |
+| 2x16 | 1.411 |
+| 4x8 | 1.221 |
+| Default serial last (32 threads) | 1.445 |
+
+Peak RSS about 38,600 MiB across modes. Four workers/eight threads
+1.184x faster than the final control (1.954x bracketing average);
+cold/warm caching variability prevents claiming a 2x full load gain.
+
+## Phase 19A — full checkpoint loading pilot
+
+Opt-in `lingbot_parallel_checkpoint` overrides only the private CPU
+reference LingBot unquantized loader. Four threads load safetensors
+shards using the existing conversion; merge dictionaries in original
+file order, reject duplicates, and verify eight intra-op threads in
+each worker. Log all-shard elapsed time and peak RSS. Benchmark sets
+OMP_NUM_THREADS=8 and MKL_NUM_THREADS=8 for the entire child process,
+as in Phase 19; this can also influence LoRA merge and subsequent CPU
+work, so total timing is a combined threading/loader pilot. Default
+loader and weights are unchanged. Require accepted Phase 18 control
+and exact decoded video hash, all thirteen shards, same GPU/boot/
+affinity/library/frozen workload. No additional checkpoint files or
+GPU headroom rule.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way --vae-one-way --parallel-checkpoint \
+ --previous reference-results/performance-phase18-r18-profile-20261231-012906/summary.json
+```
