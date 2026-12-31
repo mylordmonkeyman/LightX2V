@@ -202,6 +202,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "39": "4169e63fcf05149f67f0ea778fbf8efdcfbdbb0e",
         "40": "d5acaeac249437775a008b8b3a7d628fd7d6c15b",
         "41": "6b23929a2b24e59596b6bc890808194e726b774d",
+        "42": "e153d74c2fc6c5f6eb6ba29692d72d407bab14a1",
     }[control_phase]
     if (
         not previous
@@ -342,12 +343,27 @@ def gate_phase40(previous, identity, sample, mode, control_phase="40"):
         raise RuntimeError("Phase 40 dispatch coverage mismatch")
 
 
-def gate_phase41(previous, identity, sample, mode):
-    gate_phase40(previous, identity, sample, mode, control_phase="41")
+def gate_phase41(previous, identity, sample, mode, control_phase="41"):
+    gate_phase40(previous, identity, sample, mode, control_phase=control_phase)
     if previous.get("native_router_groups_library_sha256") != identity["native_router_groups_library_sha256"]:
         raise RuntimeError("Phase 41 router library identity mismatch")
     if previous.get("native_router_groups_calls") != [48, 96, 144, 192]:
         raise RuntimeError("Phase 41 router coverage mismatch")
+
+
+def gate_phase42(previous, identity, sample, mode):
+    gate_phase41(previous, identity, sample, mode, control_phase="42")
+    if previous.get("native_moe_activation_lut_library_sha256") != identity["native_moe_activation_lut_library_sha256"]:
+        raise RuntimeError("Phase 42 LUT library identity mismatch")
+    if previous.get("native_moe_activation_lut_calls") != previous["native_moe_activation_calls"]:
+        raise RuntimeError("Phase 42 LUT coverage mismatch")
+
+
+def parse_native_shared_activation(log):
+    calls = [int(n) for n in re.findall(r"LingBot native SM70 shared expert activation cumulative calls: (\d+)", log)]
+    if calls != [48, 96, 144, 192]:
+        raise RuntimeError("Expected one native shared expert activation per transformer block")
+    return calls
 
 
 def parse_native_moe_activation_lut(log):
@@ -739,7 +755,10 @@ def main():
     parser.add_argument("--native-moe-dispatch", action="store_true", help="Phase 40: native sorted-route expert dispatch")
     parser.add_argument("--native-router-groups", action="store_true", help="Phase 41: native correction, group scores and masking")
     parser.add_argument("--native-moe-activation-lut", action="store_true", help="Phase 42: exact PyTorch FP16 SiLU lookup table")
+    parser.add_argument("--native-shared-activation", action="store_true", help="Phase 43: reuse the exact FP16 LUT for the shared expert")
     args = parser.parse_args()
+    if args.native_shared_activation and not args.native_moe_activation_lut:
+        parser.error("Native shared activation requires Phase 42")
     if args.native_moe_activation_lut and not args.native_router_groups:
         parser.error("Native LUT activation requires Phase 41")
     if args.native_router_groups and not args.native_moe_dispatch:
@@ -1009,13 +1028,18 @@ def main():
                                                                 identity["workload"] = fingerprint(config, request)
                                                                 identity["native_router_groups_library_sha256"] = hashlib.sha256(router_library.read_bytes()).hexdigest()
                                                                 if args.native_moe_activation_lut:
-                                                                    gate_phase41(previous, identity, gpu, args.native_qk_rope_mode)
+                                                                    if not args.native_shared_activation:
+                                                                        gate_phase41(previous, identity, gpu, args.native_qk_rope_mode)
                                                                     lut_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_moe_activation_lut.so"
                                                                     if not lut_library.is_file():
                                                                         raise RuntimeError("Build native SM70 LUT activation library before running")
                                                                     config["lingbot_v100_native_moe_activation_lut"] = True
                                                                     identity["workload"] = fingerprint(config, request)
                                                                     identity["native_moe_activation_lut_library_sha256"] = hashlib.sha256(lut_library.read_bytes()).hexdigest()
+                                                                    if args.native_shared_activation:
+                                                                        gate_phase42(previous, identity, gpu, args.native_qk_rope_mode)
+                                                                        config["lingbot_v100_native_shared_activation"] = True
+                                                                        identity["workload"] = fingerprint(config, request)
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -1041,7 +1065,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'42' if args.native_moe_activation_lut else '41' if args.native_router_groups else '40' if args.native_moe_dispatch else '39' if args.native_moe_activation else '38' if args.native_rms_full else '37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'43' if args.native_shared_activation else '42' if args.native_moe_activation_lut else '41' if args.native_router_groups else '40' if args.native_moe_dispatch else '39' if args.native_moe_activation else '38' if args.native_rms_full else '37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -1153,6 +1177,8 @@ def main():
             summary["native_qk_norm_calls"] = parse_native_qk_norm(completed_log)
         if args.skip_attention_metadata:
             summary["skipped_attention_metadata_calls"] = parse_attention_metadata(completed_log)
+        if args.native_shared_activation:
+            summary["native_shared_activation_calls"] = parse_native_shared_activation(completed_log)
         if args.native_moe_activation_lut:
             summary["native_moe_activation_lut_calls"] = parse_native_moe_activation_lut(completed_log)
         if args.native_router_groups:

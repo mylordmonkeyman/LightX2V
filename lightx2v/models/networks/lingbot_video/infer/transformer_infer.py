@@ -109,6 +109,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 from lightx2v.models.networks.lingbot_video.infer.v100_moe_activation import NativeMoEActivation
 
                 self.native_moe_activation = NativeMoEActivation()
+        self.native_shared_activation = config.get("lingbot_v100_native_shared_activation", False)
+        self.native_shared_activation_calls = 0
+        if self.native_shared_activation and not self.native_moe_activation_lut:
+            raise ValueError("Native shared expert activation requires Phase 42")
         self.native_moe_dispatch = None
         if config.get("lingbot_v100_native_moe_dispatch", False):
             if self.native_moe_activation is None or self.num_experts != 128:
@@ -315,10 +319,15 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self._breakdown_boundary("attention_out")
         return weights.attn.to_out.apply(hidden_states.to(dtype=self.compute_dtype))
 
-    def _dense_mlp(self, weights, hidden_states):
+    def _dense_mlp(self, weights, hidden_states, native_shared=False):
         gate = weights.gate_proj.apply(hidden_states)
         up = weights.up_proj.apply(hidden_states)
-        return weights.down_proj.apply(F.silu(gate) * up)
+        if native_shared:
+            activation = self.native_moe_activation(up, gate)
+            self.native_shared_activation_calls += 1
+        else:
+            activation = F.silu(gate) * up
+        return weights.down_proj.apply(activation)
 
     def _group_limited_topk(self, scores_for_choice):
         seq_len = scores_for_choice.shape[0]
@@ -369,7 +378,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             self.moe_captured = True
         if getattr(weights, "shared_experts", None) is not None:
             self._breakdown_boundary("shared_experts")
-            output = output + self._dense_mlp(weights.shared_experts, hidden_states)
+            output = output + self._dense_mlp(weights.shared_experts, hidden_states, native_shared=self.native_shared_activation)
         return output
 
     def _ffn(self, weights, hidden_states):
@@ -608,9 +617,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             if self.native_moe_combine is not None:
                 logger.info("LingBot native SM70 weighted combine cumulative calls: {}", self.native_moe_combine_calls)
             if self.native_moe_activation is not None:
-                logger.info("LingBot native SM70 expert activation cumulative calls: {}", self.native_moe_activation.calls)
+                routed_calls = self.native_moe_activation.calls - self.native_shared_activation_calls
+                logger.info("LingBot native SM70 expert activation cumulative calls: {}", routed_calls)
                 if self.native_moe_activation_lut:
-                    logger.info("LingBot native SM70 LUT activation cumulative calls: {}", self.native_moe_activation.calls)
+                    logger.info("LingBot native SM70 LUT activation cumulative calls: {}", routed_calls)
+                if self.native_shared_activation:
+                    logger.info("LingBot native SM70 shared expert activation cumulative calls: {}", self.native_shared_activation_calls)
             if self.native_moe_dispatch is not None:
                 logger.info("LingBot native SM70 expert dispatch cumulative calls: {}", self.native_moe_dispatch.calls)
             if self.native_router_groups is not None:
