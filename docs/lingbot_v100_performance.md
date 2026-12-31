@@ -1151,3 +1151,37 @@ changes or additional VRAM stop limits.
 python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way --vae-one-way \
  --previous reference-results/performance-phase17a-r18-profile-20261231-002751/summary.json
 ```
+
+### Phase 18 measured result (2026-12-31 UTC)
+
+Accepted decoded RGB24 anchor on c772ddd659fac3009b0b8da5ea048535d7f365cb.
+VAE 6.9395 vs 7.2080 s, decoder allocated peak 8275 vs 8480 MiB;
+reserved peak 9732 vs 9936 MiB. Decoder upload 143.793 MiB in
+0.1070 s, decode 6.1962 s, release 0.000293 s. Entire run 69.5636
+vs 65.1509 s, primarily variation in model load (22.7235 vs
+19.4367 s), with overall driver peak unchanged at 29836 MiB.
+Retain Phase 18 opt-in provisionally; no claim of total speed gain.
+
+## Phase 19 — real checkpoint shard loading probe
+
+Original base loader opens each safetensors shard and converts
+individual tensors to FP16 or FP32 for sensitive keys, sequentially.
+Benchmark the four largest actual source transformer shards on the
+same host with exact production loader and dtype selection. Compare
+inherited default serial loading before/after, serial eight threads,
+two workers with 8/16 intra-op threads, and four workers with 4/8
+threads. Each configuration is in a fresh process to avoid thread
+pool reconfiguration; report actual worker thread counts. Hash all
+converted tensor bytes, shapes and dtypes outside timing, require
+same digest, log source dtype distribution and peak RSS. The source
+is never changed. A bounded sample avoids needing two full checkpoint
+copies and the host-memory preflight accounts for input pages and
+conversion allocations. No GPU free-memory sweep threshold. This
+is a warm/page-cache-sensitive CPU loader diagnostic, not full
+model loading or LoRA merging; report both bracketing serial control
+times and speedup versus the last baseline to limit cold-cache bias.
+Only adopt a winning configuration in full video tests after review.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_checkpoint.py
+```
