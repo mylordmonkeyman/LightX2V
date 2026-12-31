@@ -57,6 +57,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.profile_breakdown = config.get("lingbot_profile_breakdown", False)
         self.broadcast_modulation = config.get("lingbot_broadcast_modulation", False)
         self.probe_compact_modulation = config.get("lingbot_probe_compact_modulation", False)
+        self.compact_modulation = config.get("lingbot_compact_modulation", False)
         if self.broadcast_modulation and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("Broadcast modulation pilot requires reference CPU block offload")
         self.breakdown_events = []
@@ -336,7 +337,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
     def infer(self, block_weights, pre_infer_out):
         hidden_states = pre_infer_out.hidden_states
         temb6 = pre_infer_out.temb6
-        if self.broadcast_modulation:
+        if self.compact_modulation:
+            if temb6.shape != (1, 6 * self.hidden_size) or temb6.dtype != torch.float32:
+                raise ValueError("Unexpected compact FP32 timestep modulation")
+        elif self.broadcast_modulation:
             # Pre-infer expands one timestep embedding over all tokens before
             # its existing GEMM. Verify the actual result before broadcasting;
             # do not assume that changing GEMM shape preserves its rounding.

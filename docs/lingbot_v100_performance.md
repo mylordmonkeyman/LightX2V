@@ -1342,3 +1342,27 @@ control and exact video anchor. Diagnostic timing is not comparable
 to speed controls. No new VRAM limit. Subsequent speed pilot can
 use a matching compact GEMM shape on every timestep, with full
 video parity checked again.
+
+### Phase 22 measured result — accepted diagnostic
+
+Archive `performance-phase22-r18-profile-20261231-025241.zip`.
+Exact decoded anchor. All four timesteps: only 128 and 1024 rows
+matched the full projection's first row exactly; 1, 8, 16, 32, 64,
+256, 512 did not. All four compact storage checks 49152 bytes.
+Peak driver use 26976 MiB vs Phase 21 28276 (-1300 MiB); peak
+allocated 26194.944 MiB vs 27173.888. DiT 31.999 s and total
+64.683 s are diagnostic, not matched speed results.
+
+## Phase 23 — 128-row compact timestep projection
+
+Use exactly the smallest matching Phase 22 projection shape in the
+actual pre-infer path: keep existing temb_input for post-infer,
+evaluate SiLU and time_modulation on only its first 128 rows, then
+clone row zero. Skip full projection, full-row equality and shape
+probes. Transformer consumes the one-row FP32 result and uses the
+existing broadcast arithmetic. Keep 18 residents and every other
+validated Phase 21 flag. Require Phase 21 as performance control
+and Phase 22 diagnostic with matching GPU, boot, workload, affinity,
+binary, full decoded parity and all-step 128-row parity.
+Verify four compact markers and the full RGB24 anchor again.
+No additional VRAM threshold; no default configuration changes.

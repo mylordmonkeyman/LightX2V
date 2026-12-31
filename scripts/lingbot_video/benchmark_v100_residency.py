@@ -203,6 +203,34 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         raise RuntimeError("Control run used another GPU")
 
 
+def gate_compact_probe(probe, probe_identity, sample):
+    if (
+        not probe
+        or probe.get("commit") != "b86b56dfce6e22d394467553fd225231aa74349d"
+        or not probe.get("accepted")
+        or not probe.get("diagnostic_timing_not_comparable")
+        or probe.get("decoded_sha256") != ANCHOR
+        or probe.get("resident_blocks") != 18
+        or probe.get("gpu_uuid") != sample["uuid"]
+        or probe.get("gpu_total_mib") != sample["total"]
+    ):
+        raise RuntimeError("Provide accepted Phase 22 diagnostic summary on the same GPU")
+    for key in ("workload", "timing_only", "cpu_affinity", "boot_id", "native_combine_library_sha256"):
+        if probe.get(key) != probe_identity[key]:
+            raise RuntimeError(f"Phase 22 probe mismatch: {key}")
+    evidence = probe.get("compact_modulation_probe", {})
+    steps = evidence.get("steps", [])
+    if len(steps) != 4 or not all(step.get("128") is True for step in steps) or 128 not in evidence.get("exact_rows_all_steps", []) or evidence.get("storage_bytes") != [49152] * 4:
+        raise RuntimeError("Phase 22 must verify 128-row projection at every timestep")
+
+
+def parse_compact_modulation(log):
+    rows = re.findall(r"LingBot compact modulation active: rows=(\d+), tokens=(\d+), width=(\d+), storage_bytes=(\d+)", log)
+    if rows != [("128", "20896", "12288", "49152")] * 4:
+        raise RuntimeError("Expected four 128-row compact projections")
+    return dict(rows=128, tokens=20896, width=12288, storage_bytes=49152, steps=4)
+
+
 def parse_compact_modulation_probe(log):
     steps = [json.loads(line) for line in re.findall(r"LingBot compact modulation probe: (.+)", log)]
     storage = [int(value) for value in re.findall(r"LingBot compact modulation storage: bytes=(\d+)", log)]
@@ -396,7 +424,13 @@ def main():
     parser.add_argument("--profile-breakdown", action="store_true", help="Phase 20 diagnostic: fine-grained compute-stream intervals")
     parser.add_argument("--broadcast-modulation", action="store_true", help="Phase 21: verify timestep rows and broadcast one row in every block")
     parser.add_argument("--probe-compact-modulation", action="store_true", help="Phase 22 diagnostic: compare smaller projection shapes and release expanded storage")
+    parser.add_argument("--compact-modulation", action="store_true", help="Phase 23: use the verified 128-row projection")
+    parser.add_argument("--compact-probe-result", type=Path, help="Accepted Phase 22 diagnostic summary.json")
     args = parser.parse_args()
+    if args.compact_modulation and (not args.broadcast_modulation or args.probe_compact_modulation or not args.compact_probe_result):
+        parser.error("Compact modulation requires Phase 21 broadcast, Phase 22 evidence and no probe")
+    if args.compact_probe_result and not args.compact_modulation:
+        parser.error("Compact probe result is only required for Phase 23")
     if args.probe_compact_modulation and not args.broadcast_modulation:
         parser.error("Compact modulation probe requires Phase 21 broadcast modulation")
     if args.broadcast_modulation and (not args.parallel_checkpoint or args.profile_breakdown):
@@ -483,13 +517,18 @@ def main():
             config["lingbot_parallel_checkpoint"] = True
             identity["workload"] = fingerprint(config, request)
             if args.profile_breakdown or args.broadcast_modulation:
-                if not args.probe_compact_modulation:
+                if not (args.probe_compact_modulation or args.compact_modulation):
                     gate_double_host(previous, identity, gpu, control_phase="19b")
                 config["lingbot_profile_breakdown" if args.profile_breakdown else "lingbot_broadcast_modulation"] = True
                 identity["workload"] = fingerprint(config, request)
-                if args.probe_compact_modulation:
+                if args.probe_compact_modulation or args.compact_modulation:
                     gate_double_host(previous, identity, gpu, control_phase="21")
-                    config["lingbot_probe_compact_modulation"] = True
+                    if args.compact_modulation:
+                        probe_identity = dict(identity, workload=fingerprint(dict(config, lingbot_probe_compact_modulation=True), request))
+                        gate_compact_probe(json.loads(args.compact_probe_result.read_text()), probe_identity, gpu)
+                        config["lingbot_compact_modulation"] = True
+                    else:
+                        config["lingbot_probe_compact_modulation"] = True
                     identity["workload"] = fingerprint(config, request)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
@@ -508,7 +547,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -583,7 +622,9 @@ def main():
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
         summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
-        if args.broadcast_modulation:
+        if args.compact_modulation:
+            summary["compact_modulation"] = parse_compact_modulation(completed_log)
+        elif args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
         if args.probe_compact_modulation:
             summary["compact_modulation_probe"] = parse_compact_modulation_probe(completed_log)

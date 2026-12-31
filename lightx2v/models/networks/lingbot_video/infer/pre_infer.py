@@ -18,6 +18,9 @@ class LingBotVideoPreInfer:
     def __init__(self, config):
         self.config = config
         self.probe_compact_modulation = config.get("lingbot_probe_compact_modulation", False)
+        self.compact_modulation = config.get("lingbot_compact_modulation", False)
+        if self.compact_modulation and (self.probe_compact_modulation or not config.get("lingbot_broadcast_modulation", False)):
+            raise ValueError("Compact modulation requires broadcast modulation without the probe")
         if self.probe_compact_modulation and not config.get("lingbot_broadcast_modulation", False):
             raise ValueError("Compact modulation probe requires broadcast modulation")
         self.patch_size = tuple(config.get("patch_size", (1, 2, 2)))
@@ -72,7 +75,20 @@ class LingBotVideoPreInfer:
         )
         t_emb = weights.time_linear_2.apply(F.silu(weights.time_linear_1.apply(timestep_proj.float())))
         temb_input = t_emb.expand(hidden_states.shape[0], -1).contiguous()
-        temb6 = weights.time_modulation.apply(F.silu(temb_input.float()))
+        if self.compact_modulation:
+            # Phase 22 verified row zero of this exact 128-row projection
+            # against the full projection in all four actual timesteps.
+            if temb_input.shape[0] < 128:
+                raise ValueError("Compact modulation needs at least 128 tokens")
+            temb6 = weights.time_modulation.apply(F.silu(temb_input[:128].float()))[:1].clone()
+            logger.info(
+                "LingBot compact modulation active: rows=128, tokens={}, width={}, storage_bytes={}",
+                temb_input.shape[0],
+                temb6.shape[1],
+                temb6.untyped_storage().nbytes(),
+            )
+        else:
+            temb6 = weights.time_modulation.apply(F.silu(temb_input.float()))
         if self.probe_compact_modulation:
             # Probe actual timestep data and the production weight/operator.
             # Only row zero will be needed by a later compact implementation.

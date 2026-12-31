@@ -202,6 +202,32 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_compact_modulation_gate_and_log(self):
+        identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="binary")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        evidence = dict(steps=[{"128": True}] * 4, exact_rows_all_steps=[128, 1024], storage_bytes=[49152] * 4)
+        probe = dict(
+            identity,
+            commit="b86b56dfce6e22d394467553fd225231aa74349d",
+            accepted=True,
+            diagnostic_timing_not_comparable=True,
+            decoded_sha256=bench.ANCHOR,
+            resident_blocks=18,
+            gpu_uuid=gpu["uuid"],
+            gpu_total_mib=gpu["total"],
+            compact_modulation_probe=evidence,
+        )
+        bench.gate_compact_probe(probe, identity, gpu)
+        for change in ({"workload": "other"}, {"accepted": False}, {"compact_modulation_probe": dict(evidence, steps=[{"128": False}] * 4)}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_compact_probe(dict(probe, **change), identity, gpu)
+        marker = "LingBot compact modulation active: rows=128, tokens=20896, width=12288, storage_bytes=49152\n"
+        self.assertEqual(bench.parse_compact_modulation(marker * 4)["rows"], 128)
+        with self.assertRaises(RuntimeError):
+            bench.parse_compact_modulation(marker * 3)
+        with self.assertRaises(RuntimeError):
+            bench.parse_compact_modulation(marker.replace("128", "256") * 4)
+
     def test_compact_modulation_probe(self):
         results = {str(rows): rows >= 64 for rows in (1, 8, 16, 32, 64, 128, 256, 512, 1024)}
 
