@@ -1067,3 +1067,46 @@ No production change until exactness and meaningful speed are shown.
 ```bash
 python scripts/lingbot_video/benchmark_v100_text_encoder.py
 ```
+
+### Phase 17 measured result (2026-12-31 UTC)
+
+Actual Torch 2.10.0+cu126, Transformers 5.27.1, Qwen3VL text
+encoder. The original production cold call was 9.9765 s; the
+instrumented steady-state two-trial medians are:
+
+| Mode | seconds | Peak allocated MiB | Exact embeddings/mask |
+| --- | ---: | ---: | --- |
+| Full | 7.6689 | 8934.6 | yes |
+| Text-only | 7.2903 | 8141.9 | yes |
+| One-way text | 1.6011 | 8141.9 | yes |
+
+All 1,576,960 FP16 embedding values and the mask matched, including
+the final original call after candidate trials. The full encoder
+contains 8,875,632,256 parameter/buffer bytes including a tied head;
+the language branch contains 8,044,936,704 bytes. On the original
+path median upload/return are 2.0739/5.1465 s, vs 1.1766/0.0004 s
+one-way. The measured 6.0679 s saving is largely avoiding CPU
+allocation and D2H copies of immutable model tensors, not speeding
+up the 0.19 s forward. Isolated results only; production generation
+VRAM and timing remain to be verified.
+
+## Phase 17A — full generation pilot of one-way text encoding
+
+Opt-in `lingbot_qwen_one_way_text` on SM70 FP16 CPU-offloaded
+Qwen3VL. For text-only calls, upload the language parameters/buffers
+and temporarily bind via functional_call on the base model; leave
+the vision branch and original host tensors untouched. Return the
+same hidden-state selection, exact cropping/mask, and cleanup as
+before. Keep image-conditioned calls on the original path. Validate
+the CPU model state following each text-only call. No defaults change.
+The benchmark requires accepted Phase 16A (not the diagnostic
+Phase 16B) control, same device, CPU affinity, boot ID, native
+combine hash and frozen workload before adding the new flag. It
+requires exactly one activation log marker and decoded video hash
+parity, with the same 18-resident double-host/native-combine/VAE-trim
+configuration. No new GPU headroom limit.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way \
+ --previous reference-results/performance-phase16a-r18-profile-20261230-235550/summary.json
+```

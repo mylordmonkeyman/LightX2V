@@ -3,10 +3,10 @@ import os
 from contextlib import suppress
 
 import torch
+from lightx2v_platform.base.global_var import AI_DEVICE
 from loguru import logger
 
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
     from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
@@ -42,6 +42,11 @@ class LingBotVideoQwen3VLTextEncoder:
         self.prompt_template = config.get("prompt_template", PROMPT_TEMPLATE)
         self.img_prompt_template = config.get("img_prompt_template", IMG_PROMPT_TEMPLATE)
         self._crop_start = None
+        self.one_way_text = config.get("lingbot_qwen_one_way_text", False)
+        if self.one_way_text and (
+            not self.cpu_offload or GET_DTYPE() != torch.float16 or torch.device(AI_DEVICE).type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0)
+        ):
+            raise ValueError("One-way Qwen3VL text encoding requires CPU-offloaded FP16 on SM70")
         self.load()
 
     def load(self):
@@ -105,16 +110,32 @@ class LingBotVideoQwen3VLTextEncoder:
         self._crop_start = int(prefix["input_ids"].shape[1])
         return self._crop_start
 
+    def _one_way_text_forward(self, inputs):
+        # T2V needs only the language branch and hidden states. The immutable
+        # CPU parameters stay in place; functional_call temporarily binds
+        # CUDA copies, then restores the original parameter/buffer bindings.
+        base = self.text_encoder.model
+        device = self._device()
+        state = {name: tensor.to(device) for name, tensor in list(base.named_parameters()) + list(base.named_buffers()) if name.startswith("language_model.")}
+        try:
+            return torch.func.functional_call(base, state, (), dict(inputs, output_hidden_states=True), strict=False)
+        finally:
+            state.clear()
+
     @torch.no_grad()
     def infer(self, prompt, images=None):
-        if self.cpu_offload:
+        one_way = self.one_way_text and images is None
+        if self.cpu_offload and not one_way:
             self.text_encoder.to(AI_DEVICE)
         device = self._device()
         inputs = self._build_prompt_inputs(prompt, images=images).to(device)
-        outputs = self.text_encoder(
-            **inputs,
-            output_hidden_states=self.hidden_state_skip_layer is not None,
-        )
+        if one_way:
+            outputs = self._one_way_text_forward(inputs)
+        else:
+            outputs = self.text_encoder(
+                **inputs,
+                output_hidden_states=self.hidden_state_skip_layer is not None,
+            )
         if self.hidden_state_skip_layer is not None:
             prompt_embeds = outputs.hidden_states[-(self.hidden_state_skip_layer + 1)]
         else:
@@ -135,7 +156,12 @@ class LingBotVideoQwen3VLTextEncoder:
         if self.cpu_offload:
             for key, value in list(result.items()):
                 result[key] = value.to(AI_DEVICE)
-            self.text_encoder.to("cpu")
+            if one_way:
+                if any(t.device.type != "cpu" for t in list(self.text_encoder.parameters()) + list(self.text_encoder.buffers())):
+                    raise RuntimeError("One-way Qwen3VL text encoding did not restore CPU model state")
+                logger.info("LingBot one-way Qwen3VL text encoding active")
+            else:
+                self.text_encoder.to("cpu")
             with suppress(Exception):
                 torch.cuda.empty_cache()
             gc.collect()
