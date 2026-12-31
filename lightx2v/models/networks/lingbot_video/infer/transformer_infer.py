@@ -151,7 +151,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 raise ValueError("Native Q/K norm requires Phase 32 SM70 reference with interleaved complex RoPE")
             from lightx2v.models.networks.lingbot_video.infer.v100_qk_norm import NativeQKNorm
 
-            self.native_qk_norm = NativeQKNorm()
+            self.native_qk_norm = NativeQKNorm(rope_mode=config.get("lingbot_v100_native_qk_rope_mode"))
         self.skip_attention_metadata = config.get("lingbot_skip_attention_metadata", False)
         self.skipped_attention_metadata_calls = 0
         if self.skip_attention_metadata and (self.attention_layout != "external" or self.native_rms_modulation is None):
@@ -545,6 +545,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     del block
             if self.native_qk_norm is not None:
                 logger.info("LingBot native SM70 Q/K norm cumulative calls: {}", self.native_qk_norm.calls)
+                if self.native_qk_norm.rope_call is not None:
+                    logger.info("LingBot native SM70 Q/K RoPE cumulative calls: {}, mode={}", self.native_qk_norm.rope_calls, self.native_qk_norm.rope_mode)
             if self.skip_attention_metadata:
                 logger.info("LingBot skipped attention metadata cumulative calls: {}", self.skipped_attention_metadata_calls)
             if self.native_rms_modulation is not None:

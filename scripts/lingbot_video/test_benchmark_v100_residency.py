@@ -11,6 +11,44 @@ import benchmark_v100_residency as bench
 
 
 class ResidencyTests(unittest.TestCase):
+    def test_native_qk_rope(self):
+        marker = "LingBot native SM70 Q/K RoPE cumulative calls: {}, mode=0\n"
+        log = "".join(marker.format(n) for n in (96, 192, 288, 384))
+        self.assertEqual(bench.parse_native_qk_rope(log, 0), [96, 192, 288, 384])
+        for bad in ("", log.replace("288", "289"), log.replace("mode=0", "mode=1", 1)):
+            with self.assertRaises(RuntimeError):
+                bench.parse_native_qk_rope(bad, 0)
+
+    def test_phase34_rope_control(self):
+        identity = dict(
+            workload="test",
+            timing_only=False,
+            cpu_affinity=[0],
+            boot_id="test",
+            native_combine_library_sha256="combine",
+            native_modulation_library_sha256="mod",
+            native_rms_modulation_library_sha256="rms",
+            native_rms_square_library_sha256="square",
+            native_qk_norm_library_sha256="qk",
+        )
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(
+            identity,
+            accepted=True,
+            resident_blocks=18,
+            decoded_sha256=bench.ANCHOR,
+            commit="a389dd169f6350b21c5fd40db7d4835e0472cfb4",
+            gpu_uuid=gpu["uuid"],
+            gpu_total_mib=gpu["total"],
+            native_rms_square_calls=[192, 384, 576, 768],
+            native_rms_modulation_calls=[192, 384, 576, 768],
+            native_qk_norm_calls=[96, 192, 288, 384],
+        )
+        bench.gate_phase34(previous, identity, gpu)
+        for change in ({"native_qk_norm_library_sha256": "other"}, {"native_qk_norm_calls": [384]}, {"workload": "wrong"}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_phase34(dict(previous, **change), identity, gpu)
+
     def test_native_qk_norm(self):
         marker = "LingBot native SM70 Q/K norm cumulative calls: {}\n"
         log = "".join(marker.format(n) for n in (96, 192, 288, 384))

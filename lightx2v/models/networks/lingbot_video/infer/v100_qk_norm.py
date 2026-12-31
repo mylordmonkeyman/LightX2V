@@ -8,10 +8,11 @@ import torch
 from lightx2v.models.networks.lingbot_video.infer.v100_rms_modulation import SQUARE_LIBRARY
 
 LIBRARY = Path(__file__).with_name("libv100_qk_norm.so")
+ROPE_LIBRARY = Path(__file__).with_name("libv100_qk_rope.so")
 
 
 class NativeQKNorm:
-    def __init__(self):
+    def __init__(self, rope_mode=None):
         self.lib = ct.CDLL(str(LIBRARY.resolve()))
         self.call = self.lib.lingbot_v100_qk_norm
         self.call.argtypes = [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p]
@@ -21,8 +22,18 @@ class NativeQKNorm:
         self.square_call.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_void_p]
         self.square_call.restype = ct.c_int
         self.calls = 0
+        self.rope_calls = 0
+        self.rope_mode = rope_mode
+        self.rope_call = None
+        if rope_mode is not None:
+            if type(rope_mode) is not int or not 0 <= rope_mode <= 8:
+                raise ValueError("Expected validated RoPE contraction mode 0 through 8")
+            self.rope_lib = ct.CDLL(str(ROPE_LIBRARY.resolve()))
+            self.rope_call = self.rope_lib.lingbot_v100_qk_rope
+            self.rope_call.argtypes = [ct.c_void_p] * 5 + [ct.c_int, ct.c_int, ct.c_void_p]
+            self.rope_call.restype = ct.c_int
 
-    def normalized_float(self, norm, x):
+    def _inverse(self, norm, x):
         if x.ndim != 3 or x.shape[1:] != (16, 128) or x.shape[0] <= 0:
             raise ValueError("Native Q/K normalization requires [tokens, 16, 128]")
         weight = norm._get_actual_weight()
@@ -41,7 +52,10 @@ class NativeQKNorm:
         if status:
             raise RuntimeError(f"Native Q/K square CUDA launch error {status}")
         inverse = torch.rsqrt(squared.mean(-1, keepdim=True) + norm.eps)
-        del squared
+        return weight, inverse, stream
+
+    def normalized_float(self, norm, x):
+        weight, inverse, stream = self._inverse(norm, x)
         output = torch.empty_like(x, dtype=torch.float32)
         status = self.call(x.data_ptr(), inverse.data_ptr(), weight.data_ptr(), output.data_ptr(), x.shape[0], stream)
         if status:
@@ -52,6 +66,17 @@ class NativeQKNorm:
     def apply_single(self, norm, x, freqs):
         if freqs.shape != (x.shape[0], 64) or freqs.dtype != torch.complex64 or freqs.device != x.device or not freqs.is_contiguous():
             raise ValueError("Expected contiguous complex64 interleaved RoPE frequencies")
+        if self.rope_call is not None:
+            if freqs.data_ptr() % 8:
+                raise ValueError("Unaligned complex RoPE frequencies")
+            weight, inverse, stream = self._inverse(norm, x)
+            output = torch.empty_like(x)
+            status = self.rope_call(x.data_ptr(), inverse.data_ptr(), weight.data_ptr(), freqs.data_ptr(), output.data_ptr(), x.shape[0], self.rope_mode, stream)
+            if status:
+                raise RuntimeError(f"Native Q/K RoPE CUDA launch error {status}")
+            self.calls += 1
+            self.rope_calls += 1
+            return output
         x_float = self.normalized_float(norm, x)
         # Preserve Torch's exact complex multiplication and final half cast.
         pairs = torch.view_as_complex(x_float.reshape(*x.shape[:-1], 64, 2))
