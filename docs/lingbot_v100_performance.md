@@ -1487,3 +1487,36 @@ same-dtype copies could offset benefits. Capture post-conversion
 process RSS/anonymous/file/swap and one-second /proc process and
 host counters during the request. Compare Phase 23 and 26A
 timings, all 138 transfers and decoded anchor. No new memory cap.
+
+### Phase 27 measured result — accepted, new fastest
+
+Archive `performance-phase27-r18-profile-20261231-045810.zip`.
+Exact anchor; all 138 transfers and 26976 MiB peak VRAM unchanged.
+Checkpoint peak RSS 65372.270 MiB vs 112446.609 MiB Phase 26A.
+At loader exit RSS 59800236 KiB, anonymous 59336260 KiB,
+file-backed 453736 KiB, process swap zero. Sampled process swap
+zero throughout, host-wide swap reads/writes just 94/4 pages
+vs 1366845/1391482 in Phase 26A. No proof every prior swap
+event was caused by the benchmark, but the reduction is striking.
+Phase 27 load 15.767 s, DiT 30.242 s, total 60.923 s.
+First step 10.480 s vs Phase 23 12.718 s, steady
+6.628/6.559/6.522 s, first packing 3.604 s vs 5.626 s.
+Keep owned checkpoint and default NUMA policy.
+
+## Phase 28 — retest 20 resident blocks with owned checkpoints
+
+Phase 24's 20-resident run passed decoded parity at peak driver
+29376 MiB but first pass was disproportionately slow (19.793 s),
+consistent with host stalls, not proven to be caused by swap.
+Phase 27 frees retained shard mappings and almost eliminates
+observed swap traffic, so retry the already validated residency
+configuration with the improved loader. Use accepted Phase 27
+18-resident control; check matching workload fingerprint ignoring
+resident count, GPU, boot, binary, CPU affinity, compact projection
+markers, independently owned shard marker and decoded anchor.
+Existing capacity projection 26976 + 2400 = 29376 MiB, less than
+32768; no new VRAM threshold or model changes. Expected transfers
+48/28/28/28 vs 48/30/30/30, saving ~6.996 GiB H2D per video.
+Measure same host telemetry, first and steady step timing, and
+exact RGB24 parity; extra residents may still provide little
+benefit since nearly all steady H2D latency is already hidden.

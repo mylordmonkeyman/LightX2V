@@ -191,6 +191,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "19b": "0d3fe9e50a45833bb31b4332503463624a8763a1",
         "21": "500be06c0fafa3990c6aa28d847cf898be964958",
         "23": "136d90a277ef317dcfcdf751c868d3820667a73e",
+        "27": "11f2707605bc86e011c73d8639e76e987c922a6e",
     }[control_phase]
     if (
         not previous
@@ -256,10 +257,13 @@ def parse_raw_host_pack(log, count):
     return [dict(calls=calls, minor_faults=minor, major_faults=major) for calls, minor, major in rows]
 
 
-def gate_compact_residency(previous, control_identity, sample):
-    gate_double_host(previous, control_identity, sample, control_phase="23")
+def gate_compact_residency(previous, control_identity, sample, owned=False):
+    phase = "27" if owned else "23"
+    gate_double_host(previous, control_identity, sample, control_phase=phase)
     if previous.get("compact_modulation") != dict(rows=128, tokens=20896, width=12288, storage_bytes=49152, steps=4):
-        raise RuntimeError("Phase 23 must confirm all four compact projections")
+        raise RuntimeError(f"Phase {phase} must confirm all four compact projections")
+    if owned and previous.get("owned_checkpoint", {}).get("files") != 13:
+        raise RuntimeError("Phase 27 must confirm all thirteen independently owned shards")
     assert_projected_capacity(20, previous, sample)
 
 
@@ -493,8 +497,8 @@ def main():
     parser.add_argument("--numa-policy", choices=("default", "interleave"), help="Phase 26 matched child memory-policy A/B on the two-node host")
     parser.add_argument("--owned-checkpoint", action="store_true", help="Phase 27: detach same-dtype safetensors from source mappings")
     args = parser.parse_args()
-    if args.owned_checkpoint and (args.resident != 18 or not args.compact_modulation or args.raw_host_pack or args.numa_policy or args.compact_probe_result):
-        parser.error("Owned checkpoint requires Phase 23 at 18 residents without other experimental flags")
+    if args.owned_checkpoint and (args.resident not in {18, 20} or not args.compact_modulation or args.raw_host_pack or args.numa_policy or args.compact_probe_result):
+        parser.error("Owned checkpoint requires Phase 23 for 18 or Phase 27 for 20 residents without other experimental flags")
     if args.numa_policy and (args.resident != 18 or not args.compact_modulation or args.raw_host_pack or args.compact_probe_result):
         parser.error("NUMA comparison requires accepted Phase 23 at 18 residents with ordinary host packing")
     if args.raw_host_pack and (args.resident != 18 or not args.compact_modulation or args.compact_probe_result):
@@ -608,14 +612,17 @@ def main():
                     else:
                         config["lingbot_probe_compact_modulation"] = True
                     identity["workload"] = fingerprint(config, request)
-                    if args.resident == 20:
+                    if args.resident == 20 and not args.owned_checkpoint:
                         gate_compact_residency(previous, identity, gpu)
                     if args.numa_policy:
                         gate_double_host(previous, identity, gpu, control_phase="23")
                     if args.owned_checkpoint:
-                        gate_double_host(previous, identity, gpu, control_phase="23")
+                        if args.resident == 18:
+                            gate_double_host(previous, identity, gpu, control_phase="23")
                         config["lingbot_owned_checkpoint"] = True
                         identity["workload"] = fingerprint(config, request)
+                        if args.resident == 20:
+                            gate_compact_residency(previous, identity, gpu, owned=True)
                     if args.raw_host_pack:
                         gate_double_host(previous, identity, gpu, control_phase="23")
                         config["lingbot_raw_host_pack"] = True
@@ -637,7 +644,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
