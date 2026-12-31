@@ -1254,3 +1254,35 @@ results; require exact RGB24 anchor against accepted Phase 18,
 not rejected 19A. No new VRAM or host memory threshold. Parallel
 loading remains opt-in. If parity still fails, isolate full
 checkpoint loading/LoRA and CPU thread configuration independently.
+
+### Phase 19B measured result — accepted
+
+Archive `performance-phase19b-r18-profile-20261231-022545.zip`,
+commit 0d3fe9e50a45833bb31b4332503463624a8763a1.
+Exact decoded RGB24 anchor; all 13 shards in 8.924 s, original
+and restored threads both 32. Load 18.233 s vs 22.724 s Phase 18.
+Text 2.348 s, DiT 32.138 s, VAE 6.891 s, total 65.581 s vs
+69.564 s. Peak GPU used 29836 MiB unchanged; peak host RSS
+114151 MiB includes mapped file pages.
+
+## Phase 20 — detailed compute-stream breakdown
+
+Diagnostic only, same exact Phase 19B math, checkpoint policy,
+resident count, and anchor video. Record adjacent CUDA event
+intervals inside the real transformer block on its current stream,
+reuse existing synchronization at block boundaries, and aggregate
+per-step intervals and invocation counts. Distinguish QKV projection,
+Q/K normalization and RoPE, attention backend, output projection,
+pre-attention modulation, post-attention residual and FFN
+modulation, routing, routed experts (including dispatch/combine),
+shared experts, dense FFN, and final residual. These intervals
+include host submission gaps where the stream is idle; they are not
+kernel-only durations. No new memory threshold or weight changes.
+Require matching accepted Phase 19B control and exactly four
+complete 48-block profiles. Diagnostic timing is not comparable
+to prior speed runs, even if the hash matches.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --text-one-way --vae-one-way --parallel-checkpoint --profile-breakdown \
+ --previous reference-results/performance-phase19b-r18-profile-20261231-022545/summary.json
+```

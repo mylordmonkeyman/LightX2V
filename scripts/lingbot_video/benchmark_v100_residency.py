@@ -184,6 +184,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "16a": "b834a17c35d906c3b2dd7251f78d08e57fd1ee5c",
         "17a": "89fea0a73d4985795965720050e60c3b16baabbd",
         "18": "c772ddd659fac3009b0b8da5ea048535d7f365cb",
+        "19b": "0d3fe9e50a45833bb31b4332503463624a8763a1",
     }[control_phase]
     if (
         not previous
@@ -199,6 +200,31 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
             raise RuntimeError(f"Control run mismatch: {key}")
     if previous["gpu_uuid"] != sample["uuid"] or previous["gpu_total_mib"] != sample["total"]:
         raise RuntimeError("Control run used another GPU")
+
+
+def parse_breakdown(log):
+    steps = [json.loads(line) for line in re.findall(r"LingBot breakdown profile: (.+)", log)]
+    if len(steps) != 4:
+        raise RuntimeError("Expected four breakdown profiles")
+    totals = {}
+    required = {"pre_attention_modulation", "qkv_projection", "qk_norm_rope", "attention_backend", "attention_out", "between_attention_ffn", "post_ffn_residual"}
+    optional = {"router", "routed_experts", "shared_experts", "dense_ffn"}
+    for step in steps:
+        stages = step["stages"]
+        if step["blocks"] != 48 or step["tokens"] != 20896 or not required <= stages.keys() or not stages.keys() <= required | optional:
+            raise RuntimeError("Unexpected breakdown coverage or workload")
+        if any(stages[name]["calls"] != 48 for name in required):
+            raise RuntimeError("Incomplete block breakdown")
+        calls = {name: stages.get(name, {}).get("calls", 0) for name in optional}
+        if calls["router"] != calls["routed_experts"] or calls["router"] + calls["dense_ffn"] != 48 or calls["shared_experts"] > calls["router"]:
+            raise RuntimeError("Incomplete expert breakdown")
+        for name, entry in stages.items():
+            if not 0 < entry["calls"] <= 48 or not 0 <= entry["seconds"] < float("inf"):
+                raise RuntimeError("Invalid stage timing")
+            total = totals.setdefault(name, {"calls": 0, "seconds": 0.0})
+            total["calls"] += entry["calls"]
+            total["seconds"] += entry["seconds"]
+    return dict(steps=steps, totals=totals)
 
 
 def parse_parallel_checkpoint(log):
@@ -347,7 +373,10 @@ def main():
     parser.add_argument("--text-one-way", action="store_true", help="Phase 17A full video pilot of one-way Qwen3VL text encoding")
     parser.add_argument("--vae-one-way", action="store_true", help="Phase 18 decoder-only one-way VAE transfer")
     parser.add_argument("--parallel-checkpoint", action="store_true", help="Phase 19B scoped four-shard parallel checkpoint loading with eight intra-op threads")
+    parser.add_argument("--profile-breakdown", action="store_true", help="Phase 20 diagnostic: fine-grained compute-stream intervals")
     args = parser.parse_args()
+    if args.profile_breakdown and not args.parallel_checkpoint:
+        parser.error("Breakdown requires the validated Phase 19B configuration")
     if args.parallel_checkpoint and not args.vae_one_way:
         parser.error("Parallel checkpoint pilot requires validated Phase 18 configuration")
     if args.vae_one_way and not args.text_one_way:
@@ -423,9 +452,14 @@ def main():
         config["lingbot_vae_one_way_decode"] = True
         identity["workload"] = fingerprint(config, request)
         if args.parallel_checkpoint:
-            gate_double_host(previous, identity, gpu, control_phase="18")
+            if not args.profile_breakdown:
+                gate_double_host(previous, identity, gpu, control_phase="18")
             config["lingbot_parallel_checkpoint"] = True
             identity["workload"] = fingerprint(config, request)
+            if args.profile_breakdown:
+                gate_double_host(previous, identity, gpu, control_phase="19b")
+                config["lingbot_profile_breakdown"] = True
+                identity["workload"] = fingerprint(config, request)
     elif args.capture_qkv or args.text_one_way:
         gate_double_host(previous, identity, gpu, control_phase="16a")
         if args.text_one_way:
@@ -443,7 +477,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -458,6 +492,8 @@ def main():
         summary["control_commit"] = previous["commit"]
         summary["control_timings_s"] = previous["timings_s"]
         summary["control_driver_peak_used_mib"] = previous["driver_peak_used_mib"]
+    if args.profile_breakdown:
+        summary["diagnostic_timing_not_comparable"] = True
     if capture_path is not None:
         summary[f"{capture_kind}_capture_path"] = str(capture_path)
         summary["diagnostic_timing_not_comparable"] = True
@@ -516,6 +552,8 @@ def main():
         summary.update(driver_peak_used_mib=max(s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples))
         completed_log = log_file.read_text()
         summary.update(validate_log(completed_log, args.resident, args.timing_only, args.packed, args.native_combine, args.double_host, args.text_one_way, args.vae_one_way, args.parallel_checkpoint))
+        if args.profile_breakdown:
+            summary["breakdown"] = parse_breakdown(completed_log)
         if args.trim_vae_cache:
             summary.update(parse_vae_cache_boundary(completed_log))
         if args.parallel_checkpoint:

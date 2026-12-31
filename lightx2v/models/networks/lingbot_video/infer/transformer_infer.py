@@ -1,3 +1,4 @@
+import json
 from contextlib import nullcontext
 from importlib import import_module
 from math import sqrt
@@ -53,6 +54,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
         self.component_events = []
+        self.profile_breakdown = config.get("lingbot_profile_breakdown", False)
+        self.breakdown_events = []
+        self.breakdown_start = None
+        if self.profile_breakdown and not self.profile_components:
+            raise ValueError("LingBot breakdown requires component profiling")
         self.attention_layout = config.get("lingbot_attention_layout", "auto")
         self.probe_attention = config.get("lingbot_probe_attention", False)
         self.attention_probed = False
@@ -148,6 +154,26 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             raise ValueError("External LingBot attention returned an invalid BSHD tensor")
         return result.reshape(q.shape[0], -1)
 
+    def _breakdown_boundary(self, next_stage):
+        """Record adjacent intervals on the current compute stream, without synchronizing."""
+        if not self.profile_breakdown:
+            return
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        if self.breakdown_start is not None:
+            name, start = self.breakdown_start
+            self.breakdown_events.append((name, start, event))
+        self.breakdown_start = (next_stage, event) if next_stage is not None else None
+
+    def _log_breakdown(self, tokens, blocks):
+        stages = {}
+        for name, start, end in self.breakdown_events:
+            entry = stages.setdefault(name, {"calls": 0, "seconds": 0.0})
+            entry["calls"] += 1
+            entry["seconds"] += start.elapsed_time(end) / 1000
+        logger.info("LingBot breakdown profile: {}", json.dumps({"tokens": tokens, "blocks": blocks, "stages": stages}, sort_keys=True))
+        self.breakdown_events.clear()
+
     def _attention(self, weights, hidden_states, rotary_emb):
         q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         k = weights.attn.to_k.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
@@ -158,11 +184,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             capture_qkv(self.qkv_capture_path, weights.attn, hidden_states, q, k, v)
             self.qkv_captured = True
 
+        self._breakdown_boundary("qk_norm_rope")
         q, k = weights.attn.rope.apply(
             weights.attn.norm_q.apply(q),
             weights.attn.norm_k.apply(k),
             rotary_emb,
         )
+        self._breakdown_boundary("attention_backend")
         seq_len = q.shape[0]
         cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=q.device)
         if self.attention_layout == "native":
@@ -197,6 +225,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 self.attention_capture_path,
             )
             logger.info("LingBot attention operands saved: {}", self.attention_capture_path)
+        self._breakdown_boundary("attention_out")
         return weights.attn.to_out.apply(hidden_states.to(dtype=self.compute_dtype))
 
     def _dense_mlp(self, weights, hidden_states):
@@ -235,6 +264,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
 
     def _moe(self, weights, hidden_states):
         top_indices, top_scores = self._route(weights, hidden_states)
+        self._breakdown_boundary("routed_experts")
         if self.native_moe_combine is None:
             output = weights.fused_moe.apply(hidden_states, top_indices, top_scores)
         else:
@@ -246,15 +276,19 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             capture_routed_moe(self.moe_capture_path, weights.fused_moe, hidden_states, top_indices, top_scores, output)
             self.moe_captured = True
         if getattr(weights, "shared_experts", None) is not None:
+            self._breakdown_boundary("shared_experts")
             output = output + self._dense_mlp(weights.shared_experts, hidden_states)
         return output
 
     def _ffn(self, weights, hidden_states):
         if getattr(weights.ffn, "use_moe", False):
+            self._breakdown_boundary("router")
             return self._moe(weights.ffn, hidden_states)
+        self._breakdown_boundary("dense_ffn")
         return self._dense_mlp(weights.ffn.dense, hidden_states)
 
     def infer_block(self, weights, hidden_states, temb6, rotary_emb):
+        self._breakdown_boundary("pre_attention_modulation")
         mod = temb6 + weights.scale_shift_table.tensor.squeeze(0)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=-1)
         gate_msa, gate_mlp = gate_msa.tanh(), gate_mlp.tanh()
@@ -267,9 +301,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             ffn_start = torch.cuda.Event(enable_timing=True)
             ffn_end = torch.cuda.Event(enable_timing=True)
             attn_start.record()
+        self._breakdown_boundary("qkv_projection")
         attn_out = self._attention(weights, attn_in, rotary_emb)
         if self.profile_components:
             attn_end.record()
+        self._breakdown_boundary("between_attention_ffn")
         hidden_states = hidden_states + (gate_msa * weights.norm_post_attn.apply(attn_out)).to(hidden_states.dtype)
 
         ffn_in = (weights.norm2.apply(hidden_states) * scale_mlp + shift_mlp).to(self.compute_dtype)
@@ -279,7 +315,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if self.profile_components:
             ffn_end.record()
             self.component_events.append((attn_start, attn_end, ffn_start, ffn_end))
+        self._breakdown_boundary("post_ffn_residual")
         hidden_states = hidden_states + (gate_mlp * weights.norm_post_ffn.apply(ffn_out)).to(hidden_states.dtype)
+        self._breakdown_boundary(None)
         return hidden_states
 
     def release_reference_residents(self):
@@ -298,6 +336,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
             self.component_events.clear()
+            self.breakdown_events.clear()
+            self.breakdown_start = None
             profile = self.config.get("lingbot_profile_block_staging", False)
             copy_seconds = bind_seconds = compute_seconds = 0.0
             staged_bytes = transferred = resident_hits = 0
@@ -399,6 +439,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     sum(c.elapsed_time(d) for _, _, c, d in self.component_events) / 1000,
                 )
                 self.component_events.clear()
+            if self.profile_breakdown:
+                self._log_breakdown(hidden_states.shape[0], len(cpu_blocks))
             if profile:
                 logger.info(
                     "LingBot staging profile: blocks={}, transferred={}, resident_hits={}, H2D_GiB={:.3f}, H2D_s={:.3f}, bind_s={:.3f}, compute_s={:.3f}, allocated_GiB={:.3f}, process_peak_GiB={:.3f}, reserved_GiB={:.3f}, process_peak_reserved_GiB={:.3f}",

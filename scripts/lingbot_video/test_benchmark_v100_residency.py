@@ -202,6 +202,40 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_breakdown(self):
+        stages = {
+            name: {"calls": 48, "seconds": 0.2}
+            for name in (
+                "pre_attention_modulation",
+                "qkv_projection",
+                "qk_norm_rope",
+                "attention_backend",
+                "attention_out",
+                "between_attention_ffn",
+                "post_ffn_residual",
+                "router",
+                "routed_experts",
+                "shared_experts",
+            )
+        }
+        step = dict(tokens=20896, blocks=48, stages=stages)
+        line = "LingBot breakdown profile: " + json.dumps(step) + "\n"
+        self.assertEqual(bench.parse_breakdown(line * 4)["totals"]["qkv_projection"], {"calls": 192, "seconds": 0.8})
+        with self.assertRaises(RuntimeError):
+            bench.parse_breakdown(line * 3)
+        stages["router"]["calls"] = 47
+        with self.assertRaises(RuntimeError):
+            bench.parse_breakdown(("LingBot breakdown profile: " + json.dumps(step) + "\n") * 4)
+
+    def test_phase20_control(self):
+        identity = dict(workload="test", timing_only=False, cpu_affinity=[0], boot_id="test", native_combine_library_sha256="test")
+        gpu = {"uuid": "GPU-test", "total": 32768}
+        previous = dict(identity, accepted=True, resident_blocks=18, decoded_sha256=bench.ANCHOR, commit="0d3fe9e50a45833bb31b4332503463624a8763a1", gpu_uuid=gpu["uuid"], gpu_total_mib=gpu["total"])
+        bench.gate_double_host(previous, identity, gpu, control_phase="19b")
+        for change in ({"commit": "other"}, {"diagnostic_timing_not_comparable": True}, {"workload": "other"}):
+            with self.assertRaises(RuntimeError):
+                bench.gate_double_host(dict(previous, **change), identity, gpu, control_phase="19b")
+
     def test_low_vram_is_telemetry_only(self):
         gpu = dict(name="Tesla V100", uuid="GPU-test", total=32768, used=4, limit=200, persistence="Enabled", temp=40, power=30)
         process = Mock(pid=123, returncode=0)
