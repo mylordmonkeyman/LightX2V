@@ -199,6 +199,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "35": "048323c272344154ae3bb99101013ea5ee4b245f",
         "36": "4d9aec303a71c2e2a442c6ad7bde484863a45c4e",
         "38": "814c5bf72b1dd34b45eca2464f4c0703bf70e1f4",
+        "39": "4169e63fcf05149f67f0ea778fbf8efdcfbdbb0e",
     }[control_phase]
     if (
         not previous
@@ -298,8 +299,8 @@ def gate_phase36(previous, identity, sample, mode):
             raise RuntimeError(f"Phase 36 coverage or mode mismatch: {key}")
 
 
-def gate_phase38(previous, identity, sample, mode):
-    gate_double_host(previous, identity, sample, control_phase="38")
+def gate_phase38(previous, identity, sample, mode, control_phase="38"):
+    gate_double_host(previous, identity, sample, control_phase=control_phase)
     for key in (
         "native_modulation_library_sha256",
         "native_rms_modulation_library_sha256",
@@ -310,7 +311,7 @@ def gate_phase38(previous, identity, sample, mode):
         "native_rms_full_library_sha256",
     ):
         if previous.get(key) != identity[key]:
-            raise RuntimeError(f"Phase 38 binary identity mismatch: {key}")
+            raise RuntimeError(f"Phase {control_phase} binary identity mismatch: {key}")
     for key, expected in (
         ("native_rms_variance_calls", {"modulation": [0, 0, 0, 0], "Q/K": [96, 192, 288, 384]}),
         ("native_rms_full_calls", [192, 384, 576, 768]),
@@ -320,7 +321,22 @@ def gate_phase38(previous, identity, sample, mode):
         ("native_qk_rope_mode", mode),
     ):
         if previous.get(key) != expected:
-            raise RuntimeError(f"Phase 38 coverage or mode mismatch: {key}")
+            raise RuntimeError(f"Phase {control_phase} coverage or mode mismatch: {key}")
+
+
+def gate_phase39(previous, identity, sample, mode):
+    gate_phase38(previous, identity, sample, mode, control_phase="39")
+    if previous.get("native_moe_activation_library_sha256") != identity["native_moe_activation_library_sha256"]:
+        raise RuntimeError("Phase 39 activation binary identity mismatch")
+    if previous.get("native_moe_activation_calls") != [6091, 12218, 18358, 24499]:
+        raise RuntimeError("Phase 39 activation coverage mismatch")
+
+
+def parse_native_moe_dispatch(log):
+    calls = [int(n) for n in re.findall(r"LingBot native SM70 expert dispatch cumulative calls: (\d+)", log)]
+    if calls != [48, 96, 144, 192]:
+        raise RuntimeError("Expected one native dispatch per transformer block")
+    return calls
 
 
 def parse_native_moe_activation(log):
@@ -688,7 +704,10 @@ def main():
     parser.add_argument("--native-qk-full", action="store_true", help="Phase 37: combine Q/K RMS and RoPE in a single kernel launch")
     parser.add_argument("--native-rms-full", action="store_true", help="Phase 38: fully fuse 2048-wide RMS and modulation")
     parser.add_argument("--native-moe-activation", action="store_true", help="Phase 39: fuse routed expert split SwiGLU in place")
+    parser.add_argument("--native-moe-dispatch", action="store_true", help="Phase 40: native sorted-route expert dispatch")
     args = parser.parse_args()
+    if args.native_moe_dispatch and not args.native_moe_activation:
+        parser.error("Native expert dispatch requires Phase 39")
     if args.native_moe_activation and not args.native_rms_full:
         parser.error("Native expert activation requires Phase 38")
     if args.native_rms_full and (not args.native_rms_variance or args.native_qk_full):
@@ -925,13 +944,22 @@ def main():
                                                     identity["workload"] = fingerprint(config, request)
                                                     identity["native_rms_full_library_sha256"] = hashlib.sha256(full_rms_library.read_bytes()).hexdigest()
                                                     if args.native_moe_activation:
-                                                        gate_phase38(previous, identity, gpu, args.native_qk_rope_mode)
+                                                        if not args.native_moe_dispatch:
+                                                            gate_phase38(previous, identity, gpu, args.native_qk_rope_mode)
                                                         activation_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_moe_activation.so"
                                                         if not activation_library.is_file():
                                                             raise RuntimeError("Build native SM70 expert activation library before running")
                                                         config["lingbot_v100_native_moe_activation"] = True
                                                         identity["workload"] = fingerprint(config, request)
                                                         identity["native_moe_activation_library_sha256"] = hashlib.sha256(activation_library.read_bytes()).hexdigest()
+                                                        if args.native_moe_dispatch:
+                                                            gate_phase39(previous, identity, gpu, args.native_qk_rope_mode)
+                                                            dispatch_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_moe_dispatch.so"
+                                                            if not dispatch_library.is_file():
+                                                                raise RuntimeError("Build native SM70 expert dispatch library before running")
+                                                            config["lingbot_v100_native_moe_dispatch"] = True
+                                                            identity["workload"] = fingerprint(config, request)
+                                                            identity["native_moe_dispatch_library_sha256"] = hashlib.sha256(dispatch_library.read_bytes()).hexdigest()
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -957,7 +985,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'39' if args.native_moe_activation else '38' if args.native_rms_full else '37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'40' if args.native_moe_dispatch else '39' if args.native_moe_activation else '38' if args.native_rms_full else '37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -1069,8 +1097,12 @@ def main():
             summary["native_qk_norm_calls"] = parse_native_qk_norm(completed_log)
         if args.skip_attention_metadata:
             summary["skipped_attention_metadata_calls"] = parse_attention_metadata(completed_log)
+        if args.native_moe_dispatch:
+            summary["native_moe_dispatch_calls"] = parse_native_moe_dispatch(completed_log)
         if args.native_moe_activation:
             summary["native_moe_activation_calls"] = parse_native_moe_activation(completed_log)
+            if args.native_moe_dispatch and summary["native_moe_activation_calls"] != previous["native_moe_activation_calls"]:
+                raise RuntimeError("Native dispatch changed active expert coverage")
         if args.native_rms_full:
             summary["native_rms_full_calls"] = parse_native_full_rms(completed_log)
         if args.native_rms_variance:
