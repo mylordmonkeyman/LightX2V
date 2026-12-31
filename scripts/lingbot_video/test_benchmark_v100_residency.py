@@ -11,6 +11,13 @@ import benchmark_v100_residency as bench
 
 
 class ResidencyTests(unittest.TestCase):
+    def test_native_moe_activation(self):
+        log = "".join(f"LingBot native SM70 weighted combine cumulative calls: {n}\nLingBot native SM70 expert activation cumulative calls: {n * 128}\n" for n in (48, 96, 144, 192))
+        self.assertEqual(bench.parse_native_moe_activation(log), [6144, 12288, 18432, 24576])
+        for bad in ("", log.replace("calls: 12288", "calls: 6144"), log.replace("calls: 144", "calls: 143")):
+            with self.assertRaises(RuntimeError):
+                bench.parse_native_moe_activation(bad)
+
     def test_native_full_rms(self):
         log = "".join(
             f"LingBot native SM70 full RMS modulation cumulative calls: {n}\nLingBot native SM70 modulation variance cumulative calls: 0\nLingBot native SM70 Q/K variance cumulative calls: {n // 2}\nLingBot native SM70 RMS square cumulative calls: 0\n"

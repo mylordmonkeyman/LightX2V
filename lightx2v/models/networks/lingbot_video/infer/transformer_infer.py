@@ -94,6 +94,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             from lightx2v.models.networks.lingbot_video.infer.v100_moe_combine import NativeCombine
 
             self.native_moe_combine = NativeCombine()
+        self.native_moe_activation = None
+        if config.get("lingbot_v100_native_moe_activation", False):
+            if self.native_moe_combine is None or not config.get("lingbot_v100_native_rms_full", False):
+                raise ValueError("Native expert activation requires Phase 38 reference inference")
+            from lightx2v.models.networks.lingbot_video.infer.v100_moe_activation import NativeMoEActivation
+
+            self.native_moe_activation = NativeMoEActivation()
         self.native_modulation = None
         if config.get("lingbot_v100_native_modulation", False):
             if not self.compact_modulation or self.native_moe_combine is None:
@@ -326,7 +333,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if self.native_moe_combine is None:
             output = weights.fused_moe.apply(hidden_states, top_indices, top_scores)
         else:
-            output = weights.fused_moe.apply(hidden_states, top_indices, top_scores, route_combine=self.native_moe_combine)
+            output = weights.fused_moe.apply(hidden_states, top_indices, top_scores, route_combine=self.native_moe_combine, expert_activation=self.native_moe_activation)
             self.native_moe_combine_calls += 1
             if self.native_moe_combine_calls == 1:
                 logger.info("LingBot native SM70 weighted combine active")
@@ -573,6 +580,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 logger.info("LingBot native SM70 modulation cumulative calls: {}", self.native_modulation.calls)
             if self.native_moe_combine is not None:
                 logger.info("LingBot native SM70 weighted combine cumulative calls: {}", self.native_moe_combine_calls)
+            if self.native_moe_activation is not None:
+                logger.info("LingBot native SM70 expert activation cumulative calls: {}", self.native_moe_activation.calls)
             if self.profile_components:
                 logger.info(
                     "LingBot component profile: tokens={}, blocks={}, attention_s={:.3f}, ffn_s={:.3f}",

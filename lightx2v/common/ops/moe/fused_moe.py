@@ -918,6 +918,7 @@ class _TorchFusedMoE(FusedMoETemplate):
         output: torch.Tensor | None = None,
         *,
         route_combine=None,
+        expert_activation=None,
     ) -> torch.Tensor:
         if token_selected_experts.dtype not in {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}:
             raise TypeError(f"token_selected_experts must have an integer dtype, got {token_selected_experts.dtype}")
@@ -942,7 +943,8 @@ class _TorchFusedMoE(FusedMoETemplate):
 
         permuted_input, permuted_to_expanded, permuted_experts, counts = self._permute_routes(input, token_selected_experts)
         workload_stats.record_moe_routing(counts)
-        permuted_output = workload_stats.capture_compute(self._run_experts, permuted_input, permuted_experts, counts)
+        expert_args = () if expert_activation is None else (expert_activation,)
+        permuted_output = workload_stats.capture_compute(self._run_experts, permuted_input, permuted_experts, counts, *expert_args)
         if route_combine is not None:
             return route_combine(permuted_output, permuted_to_expanded, token_final_scales, output=result)
         expanded_output = torch.empty_like(permuted_output)
@@ -1042,7 +1044,10 @@ class TorchExpertLoopFusedMoE(_TorchFusedMoE):
         permuted_input: torch.Tensor,
         permuted_experts: torch.Tensor | None,
         counts: torch.Tensor,
+        expert_activation=None,
     ) -> torch.Tensor:
+        if expert_activation is not None and not self.split_swiglu:
+            raise ValueError("Native expert activation requires split SwiGLU")
         permuted_output = torch.empty(
             (permuted_input.shape[0], self.output_size),
             dtype=permuted_input.dtype,
@@ -1069,7 +1074,7 @@ class TorchExpertLoopFusedMoE(_TorchFusedMoE):
                 gate = None
                 if self.split_swiglu:
                     gate = torch.mm(expert_input, fc1_gate_weights[expert_idx].t())
-                projected = self._activate(projected, gate)
+                projected = self._activate(projected, gate) if expert_activation is None else expert_activation(projected, gate)
                 destination = permuted_output[start:end]
                 fc2_bias = fc2_biases[expert_idx]
                 if fc2_bias is None:
