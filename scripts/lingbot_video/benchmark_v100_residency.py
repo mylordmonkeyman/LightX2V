@@ -197,6 +197,7 @@ def gate_double_host(previous, control_identity, sample, control_phase="15f"):
         "32": "ef3e41e09226bf9d89c0f81b419a7d621f972d15",
         "34": "a389dd169f6350b21c5fd40db7d4835e0472cfb4",
         "35": "048323c272344154ae3bb99101013ea5ee4b245f",
+        "36": "4d9aec303a71c2e2a442c6ad7bde484863a45c4e",
     }[control_phase]
     if (
         not previous
@@ -273,9 +274,39 @@ def gate_phase35(previous, identity, sample, mode):
             raise RuntimeError(f"Phase 35 coverage or mode mismatch: {key}")
 
 
-def parse_native_variance(log):
+def gate_phase36(previous, identity, sample, mode):
+    gate_double_host(previous, identity, sample, control_phase="36")
+    for key in (
+        "native_modulation_library_sha256",
+        "native_rms_modulation_library_sha256",
+        "native_rms_square_library_sha256",
+        "native_qk_norm_library_sha256",
+        "native_qk_rope_library_sha256",
+        "native_rms_variance_library_sha256",
+    ):
+        if previous.get(key) != identity[key]:
+            raise RuntimeError(f"Phase 36 binary identity mismatch: {key}")
+    for key, expected in (
+        ("native_rms_variance_calls", {"modulation": [192, 384, 576, 768], "Q/K": [96, 192, 288, 384]}),
+        ("native_rms_modulation_calls", [192, 384, 576, 768]),
+        ("native_qk_norm_calls", [96, 192, 288, 384]),
+        ("native_qk_rope_calls", [96, 192, 288, 384]),
+        ("native_qk_rope_mode", mode),
+    ):
+        if previous.get(key) != expected:
+            raise RuntimeError(f"Phase 36 coverage or mode mismatch: {key}")
+
+
+def parse_native_full_qk(log):
+    calls = [int(n) for n in re.findall(r"LingBot native SM70 full Q/K cumulative launches: (\d+)", log)]
+    if calls != [48, 96, 144, 192]:
+        raise RuntimeError("Expected one full Q/K launch per block")
+    return calls
+
+
+def parse_native_variance(log, full_qk=False):
     result = {}
-    for label, expected in (("modulation", [192, 384, 576, 768]), ("Q/K", [96, 192, 288, 384])):
+    for label, expected in (("modulation", [192, 384, 576, 768]), ("Q/K", [0, 0, 0, 0] if full_qk else [96, 192, 288, 384])):
         calls = [int(n) for n in re.findall(rf"LingBot native SM70 {label} variance cumulative calls: (\d+)", log)]
         if calls != expected:
             raise RuntimeError(f"Expected native {label} variance on every block")
@@ -611,7 +642,10 @@ def main():
     parser.add_argument("--native-qk-norm", action="store_true", help="Phase 34: fuse Q/K RMS epilogue and conversion for Torch complex RoPE")
     parser.add_argument("--native-qk-rope-mode", type=int, choices=range(9), help="Phase 35: fuse Q/K norm and RoPE using tested contraction mode")
     parser.add_argument("--native-rms-variance", action="store_true", help="Phase 36: fuse RMS square and exact-order mean at widths 128/2048")
+    parser.add_argument("--native-qk-full", action="store_true", help="Phase 37: combine Q/K RMS and RoPE in a single kernel launch")
     args = parser.parse_args()
+    if args.native_qk_full and (not args.native_rms_variance or args.native_qk_rope_mode != 4):
+        parser.error("Full native Q/K requires Phase 36 with RoPE mode 4")
     if args.native_rms_variance and args.native_qk_rope_mode is None:
         parser.error("Native RMS variance requires Phase 35 fused Q/K RoPE")
     if args.native_qk_rope_mode is not None and not args.native_qk_norm:
@@ -816,13 +850,22 @@ def main():
                                             identity["workload"] = fingerprint(config, request)
                                             identity["native_qk_rope_library_sha256"] = hashlib.sha256(rope_library.read_bytes()).hexdigest()
                                             if args.native_rms_variance:
-                                                gate_phase35(previous, identity, gpu, args.native_qk_rope_mode)
+                                                if not args.native_qk_full:
+                                                    gate_phase35(previous, identity, gpu, args.native_qk_rope_mode)
                                                 variance_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_rms_variance.so"
                                                 if not variance_library.is_file():
                                                     raise RuntimeError("Build native SM70 variance library before running")
                                                 config["lingbot_v100_native_rms_variance"] = True
                                                 identity["workload"] = fingerprint(config, request)
                                                 identity["native_rms_variance_library_sha256"] = hashlib.sha256(variance_library.read_bytes()).hexdigest()
+                                                if args.native_qk_full:
+                                                    gate_phase36(previous, identity, gpu, args.native_qk_rope_mode)
+                                                    full_library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_qk_full.so"
+                                                    if not full_library.is_file():
+                                                        raise RuntimeError("Build native SM70 full Q/K library before running")
+                                                    config["lingbot_v100_native_qk_full"] = True
+                                                    identity["workload"] = fingerprint(config, request)
+                                                    identity["native_qk_full_library_sha256"] = hashlib.sha256(full_library.read_bytes()).hexdigest()
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -848,7 +891,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'37' if args.native_qk_full else '36' if args.native_rms_variance else '35' if args.native_qk_rope_mode is not None else '34' if args.native_qk_norm else '33' if args.skip_attention_metadata else '32' if args.native_rms_square else '31' if args.native_rms_modulation else '30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -951,6 +994,8 @@ def main():
             summary["compact_modulation"] = parse_compact_modulation(completed_log)
         elif args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
+        if args.native_qk_full:
+            summary["native_qk_full_launches"] = parse_native_full_qk(completed_log)
         if args.native_qk_rope_mode is not None:
             summary["native_qk_rope_mode"] = args.native_qk_rope_mode
             summary["native_qk_rope_calls"] = parse_native_qk_rope(completed_log, args.native_qk_rope_mode)
@@ -959,7 +1004,7 @@ def main():
         if args.skip_attention_metadata:
             summary["skipped_attention_metadata_calls"] = parse_attention_metadata(completed_log)
         if args.native_rms_variance:
-            summary["native_rms_variance_calls"] = parse_native_variance(completed_log)
+            summary["native_rms_variance_calls"] = parse_native_variance(completed_log, full_qk=args.native_qk_full)
         elif args.native_rms_square:
             summary["native_rms_square_calls"] = parse_native_square(completed_log)
         if args.native_rms_modulation:
