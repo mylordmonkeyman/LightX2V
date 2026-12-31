@@ -1550,3 +1550,32 @@ expanded FP32 timestep input across DiT, and avoid allocating
 the ~326 MiB full final modulation. Do not assume that the
 128-row shape selected for the different pre-infer projection
 will also match the post-infer weights. No new memory limits.
+
+### Phase 29 measured result — no exact compact candidate
+
+Archive `performance-phase29-r18-profile-20261231-052412.zip`.
+All four full projection rows uniform but no shape from 1 through
+1024 matched row zero at any step. Full SiLU/projection averaged
+29.08 ms, so removing it saves at most ~0.116 s per video, excluding
+other allocation effects. Diagnostic retained original decoded
+anchor; do not compare its total runtime. Keep Phase 27 post-infer.
+
+## Phase 30 — SM70 elementwise modulation fusion
+
+Phase 20 profiled the pre-attention modulation, between attention
+and FFN, and post-FFN residual at 1.947 + 1.420 + 0.661 s for
+192 blocks, including normalization; only a subset is epilogue
+work. Keep the existing RMS normalization/reduction and all
+GEMMs. Fuse FP16 normalized input times FP32 broadcast scale plus
+FP32 shift into one kernel and convert once at the output.
+For gated residual, multiply FP32 gate by FP16 normalized
+input, round to FP16 before adding the original FP16 hidden
+state, and round sum to FP16. Explicit mul/add rounding, no FMA
+or fast math, half2 loads/stores, current PyTorch CUDA stream.
+Validate all operands (including alignment) and the real decoded
+anchor. Separate library preserves native combine binary identity.
+Require 768 calls across four steps. Smoke test finite random
+inputs and signed zeros/small values at 1, 17, 20896 tokens,
+compare FP16 bit patterns against eager Torch. Then run the
+Phase 27 18-block control configuration with native modulation
+only. No memory limits or default operator changes.

@@ -232,6 +232,13 @@ def host_memory_counters():
     return dict(vmstat=counters, memory_kib=memory)
 
 
+def parse_native_modulation(log):
+    calls = [int(n) for n in re.findall(r"LingBot native SM70 modulation cumulative calls: (\d+)", log)]
+    if calls != [192, 384, 576, 768]:
+        raise RuntimeError("Expected four native modulation epilogues for every block")
+    return calls
+
+
 def parse_final_modulation_probe(log):
     steps = [json.loads(line) for line in re.findall(r"LingBot final modulation probe: (.+)", log)]
     expected_rows = {"1", "8", "16", "32", "64", "128", "256", "512", "1024"}
@@ -514,7 +521,10 @@ def main():
     parser.add_argument("--numa-policy", choices=("default", "interleave"), help="Phase 26 matched child memory-policy A/B on the two-node host")
     parser.add_argument("--owned-checkpoint", action="store_true", help="Phase 27: detach same-dtype safetensors from source mappings")
     parser.add_argument("--probe-final-modulation", action="store_true", help="Phase 29 diagnostic: compare compact final output modulation projections")
+    parser.add_argument("--native-modulation", action="store_true", help="Phase 30: fuse affine and gated residual epilogues on SM70")
     args = parser.parse_args()
+    if args.native_modulation and (args.resident != 18 or not args.owned_checkpoint or args.probe_final_modulation):
+        parser.error("Native modulation requires the Phase 27 configuration at 18 residents without probes")
     if args.probe_final_modulation and (args.resident != 18 or not args.owned_checkpoint):
         parser.error("Final modulation probe requires Phase 27 at 18 residents")
     if args.owned_checkpoint and (args.resident not in {18, 20} or not args.compact_modulation or args.raw_host_pack or args.numa_policy or args.compact_probe_result):
@@ -637,12 +647,20 @@ def main():
                     if args.numa_policy:
                         gate_double_host(previous, identity, gpu, control_phase="23")
                     if args.owned_checkpoint:
-                        if args.resident == 18 and not args.probe_final_modulation:
+                        if args.resident == 18 and not (args.probe_final_modulation or args.native_modulation):
                             gate_double_host(previous, identity, gpu, control_phase="23")
                         config["lingbot_owned_checkpoint"] = True
                         identity["workload"] = fingerprint(config, request)
                         if args.resident == 20:
                             gate_compact_residency(previous, identity, gpu, owned=True)
+                        if args.native_modulation:
+                            gate_double_host(previous, identity, gpu, control_phase="27")
+                            library = ROOT / "lightx2v/models/networks/lingbot_video/infer/libv100_modulation.so"
+                            if not library.is_file():
+                                raise RuntimeError("Build the native SM70 modulation library before running")
+                            config["lingbot_v100_native_modulation"] = True
+                            identity["workload"] = fingerprint(config, request)
+                            identity["native_modulation_library_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
                         if args.probe_final_modulation:
                             gate_double_host(previous, identity, gpu, control_phase="27")
                             config["lingbot_probe_final_modulation"] = True
@@ -668,7 +686,7 @@ def main():
     out = (
         ROOT
         / "reference-results"
-        / f"performance-phase{'29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
+        / f"performance-phase{'30' if args.native_modulation else '29' if args.probe_final_modulation else '28' if args.owned_checkpoint and args.resident == 20 else '27' if args.owned_checkpoint else '26a' if args.numa_policy == 'default' else '26b' if args.numa_policy == 'interleave' else '25' if args.raw_host_pack else '24' if args.resident == 20 else '23' if args.compact_modulation else '22' if args.probe_compact_modulation else '21' if args.broadcast_modulation else '20' if args.profile_breakdown else '19b' if args.parallel_checkpoint else '18' if args.vae_one_way else '17a' if args.text_one_way else '16b' if args.capture_qkv else '16a' if args.double_host else '15f' if args.trim_vae_cache else ('15d' if args.resident == 16 else '15e') if args.native_combine else 15 if args.capture_moe else 14 if args.packed else 13}-r{args.resident}-{'timing' if args.timing_only else 'profile'}-{datetime.now():%Y%m%d-%H%M%S}"
     )
     out.mkdir(parents=True)
     capture_kind = "moe" if args.capture_moe else "qkv" if args.capture_qkv else None
@@ -771,6 +789,8 @@ def main():
             summary["compact_modulation"] = parse_compact_modulation(completed_log)
         elif args.broadcast_modulation:
             summary["broadcast_modulation"] = parse_broadcast_modulation(completed_log)
+        if args.native_modulation:
+            summary["native_modulation_calls"] = parse_native_modulation(completed_log)
         if args.probe_final_modulation:
             summary["final_modulation_probe"] = parse_final_modulation_probe(completed_log)
         if args.probe_compact_modulation:

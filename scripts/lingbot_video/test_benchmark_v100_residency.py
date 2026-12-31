@@ -203,6 +203,13 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_native_modulation_coverage(self):
+        log = "\n".join(f"LingBot native SM70 modulation cumulative calls: {n}" for n in (192, 384, 576, 768))
+        self.assertEqual(bench.parse_native_modulation(log), [192, 384, 576, 768])
+        for bad in (log.replace("768", "767"), log.splitlines()[0], log + "\n" + log):
+            with self.assertRaises(RuntimeError):
+                bench.parse_native_modulation(bad)
+
     def test_final_modulation_probe(self):
         rows = {str(n): dict(exact=n >= 128, ms=0.1) for n in (1, 8, 16, 32, 64, 128, 256, 512, 1024)}
         step = dict(tokens=20896, width=4096, dtype="torch.float32", uniform=True, full_ms=15.0, rows=rows)

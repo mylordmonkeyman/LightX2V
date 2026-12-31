@@ -94,6 +94,13 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             from lightx2v.models.networks.lingbot_video.infer.v100_moe_combine import NativeCombine
 
             self.native_moe_combine = NativeCombine()
+        self.native_modulation = None
+        if config.get("lingbot_v100_native_modulation", False):
+            if not self.compact_modulation or self.native_moe_combine is None:
+                raise ValueError("Native modulation requires compact SM70 FP16 reference inference")
+            from lightx2v.models.networks.lingbot_video.infer.v100_modulation import NativeModulation
+
+            self.native_modulation = NativeModulation()
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
@@ -302,7 +309,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         gate_msa, gate_mlp = gate_msa.tanh(), gate_mlp.tanh()
         scale_msa, scale_mlp = 1.0 + scale_msa, 1.0 + scale_mlp
 
-        attn_in = (weights.norm1.apply(hidden_states) * scale_msa + shift_msa).to(self.compute_dtype)
+        norm = weights.norm1.apply(hidden_states)
+        if self.native_modulation is not None:
+            attn_in = self.native_modulation.affine(norm, scale_msa, shift_msa)
+        else:
+            attn_in = (norm * scale_msa + shift_msa).to(self.compute_dtype)
+        del norm
         if self.profile_components:
             attn_start = torch.cuda.Event(enable_timing=True)
             attn_end = torch.cuda.Event(enable_timing=True)
@@ -314,9 +326,19 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if self.profile_components:
             attn_end.record()
         self._breakdown_boundary("between_attention_ffn")
-        hidden_states = hidden_states + (gate_msa * weights.norm_post_attn.apply(attn_out)).to(hidden_states.dtype)
+        norm = weights.norm_post_attn.apply(attn_out)
+        if self.native_modulation is not None:
+            hidden_states = self.native_modulation.residual(norm, gate_msa, hidden_states)
+        else:
+            hidden_states = hidden_states + (gate_msa * norm).to(hidden_states.dtype)
+        del norm
 
-        ffn_in = (weights.norm2.apply(hidden_states) * scale_mlp + shift_mlp).to(self.compute_dtype)
+        norm = weights.norm2.apply(hidden_states)
+        if self.native_modulation is not None:
+            ffn_in = self.native_modulation.affine(norm, scale_mlp, shift_mlp)
+        else:
+            ffn_in = (norm * scale_mlp + shift_mlp).to(self.compute_dtype)
+        del norm
         if self.profile_components:
             ffn_start.record()
         ffn_out = self._ffn(weights, ffn_in)
@@ -324,7 +346,12 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             ffn_end.record()
             self.component_events.append((attn_start, attn_end, ffn_start, ffn_end))
         self._breakdown_boundary("post_ffn_residual")
-        hidden_states = hidden_states + (gate_mlp * weights.norm_post_ffn.apply(ffn_out)).to(hidden_states.dtype)
+        norm = weights.norm_post_ffn.apply(ffn_out)
+        if self.native_modulation is not None:
+            hidden_states = self.native_modulation.residual(norm, gate_mlp, hidden_states)
+        else:
+            hidden_states = hidden_states + (gate_mlp * norm).to(hidden_states.dtype)
+        del norm
         self._breakdown_boundary(None)
         return hidden_states
 
@@ -469,6 +496,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                     if profile:
                         compute_seconds += perf_counter() - start
                     del block
+            if self.native_modulation is not None:
+                logger.info("LingBot native SM70 modulation cumulative calls: {}", self.native_modulation.calls)
             if self.native_moe_combine is not None:
                 logger.info("LingBot native SM70 weighted combine cumulative calls: {}", self.native_moe_combine_calls)
             if self.profile_components:
