@@ -202,6 +202,14 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_parallel_checkpoint(bad)
 
+    def test_numa_policy_marker(self):
+        self.assertEqual(bench.parse_numa_policy("policy: default\n", "default"), "default")
+        interleave = "policy: interleave\ninterleavemask: 0 1 \n"
+        self.assertEqual(bench.parse_numa_policy(interleave, "interleave"), "interleave")
+        for log in ("policy: default\n", interleave.replace("0 1", "0"), interleave * 2):
+            with self.assertRaises(RuntimeError):
+                bench.parse_numa_policy(log, "interleave")
+
     def test_raw_host_pack_profile(self):
         first = "LingBot raw host pack profile: calls=48, minor_faults=123, major_faults=45\n"
         later = "LingBot raw host pack profile: calls=30, minor_faults=7, major_faults=0\n"

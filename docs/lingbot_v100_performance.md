@@ -1427,3 +1427,31 @@ exercise direct copies including dense transpose and nonzero
 storage offsets, repeated passes and exception recovery. Require
 all 138 transfers and the decoded anchor. Performance uncertain:
 single-thread memcpy may lose to parallel PyTorch copies.
+
+### Phase 25 measured result — correct, slower
+
+Archive `performance-phase25-r18-profile-20261231-042015.zip`.
+Exact anchor, 26976 MiB peak driver unchanged. Raw host packing
+10.910/5.001/5.288/4.536 s vs ordinary Phase 23
+5.626/1.977/1.831/1.803 s. DiT 35.314 s vs 32.396 s.
+Total 67.143 s vs 65.406 s. Packing-thread minor faults
+633838/519195/795205/106501, major 38/0/0/0.
+No evidence that raw copies are faster. Retain ordinary packing.
+Faults alone do not prove swap or NUMA migration.
+
+## Phase 26 — matched NUMA memory policy A/B
+
+Existing hardware reports two nodes ~64/60 GiB and V100 on node 0.
+Peak CPU checkpoint-loader RSS ~114 GiB includes mapped file pages,
+so do not bind all memory to the GPU-local node. Test default
+memory policy (26A) vs numactl --interleave=0,1 in inference child
+(26B), identical Phase 23 flags, 18 residents, same affinity and
+intra-op threading. No global sysctl, cache dropping, or library
+changes. Log effective policy/mask from numactl --show in the
+child before exec and verify it. Record system-wide /proc/vmstat
+deltas and available/swap memory before/after; these are not
+process-specific evidence. Require exact decoded anchor for both.
+Run A then B sequentially; repeat in reverse order if variability
+could explain the difference. Compare all stages, particularly
+first pass, steady passes and checkpoint loading. Interleaved
+memory can increase remote NUMA access to staging buffers.
