@@ -1020,3 +1020,50 @@ weights and are not production peaks. No production fusion yet.
 python scripts/lingbot_video/benchmark_v100_residency.py --resident 18 --packed --native-combine --trim-vae-cache --double-host --capture-qkv \
  --previous reference-results/performance-phase16a-r18-profile-20261230-235550/summary.json
 ```
+
+### Phase 16B measured result (2026-12-31 UTC)
+
+Real [20896,2048] tokens; all 128,385,024 Q/K/V outputs exactly
+match across separate and fused replays; video retains Phase 12
+decoded RGB24 hash. Capture generation timing is diagnostic only.
+Median projection milliseconds and allocated replay peak:
+
+| Mode | ms | MiB |
+| --- | ---: | ---: |
+| Separate | 7.0743 | 606.125 |
+| Column-major views | 6.9545 | 629 |
+| Row-major views | 6.9678 | 629 |
+| Column-major contiguous | 8.0635 | 875 |
+| Row-major contiguous | 7.9447 | 875 |
+
+The fastest case saves about 0.12 ms per call, or about 0.023 s
+across all 192 blocks. Sequential measurement order and clock
+variation further limit confidence in even this small advantage.
+Do not integrate fused QKV. Phase 16A remains the production
+performance control.
+
+## Phase 17 — isolated Qwen3VL text encoder
+
+Text encoding is still around 10–11 seconds per request, even once
+DiT transfer overlap is optimized. For the actual Phase 12 T2V prompt
+and FP16 CPU-offloaded Qwen3VL, test whether moving the unused vision
+tower and LM head, calculating unused vocabulary logits, and copying
+immutable weights back to CPU account for significant latency.
+The standalone benchmark invokes the unmodified production encoder
+for the initial exact prompt-embedding/mask anchor, then compares
+instrumented full inference, language-only movement and base-model
+forward, and a one-way variant temporarily binding GPU language
+parameters/buffers via functional_call. The original parameters stay
+on CPU in the one-way case. Both candidates use the same processor,
+base-model positional indexing, hidden-state selection, cropping and
+mask handling. The final original encoder call checks for state
+changes. Test two trials in opposite order; log upload, inputs,
+forward, extraction, return/release, cache cleanup and GC separately,
+alongside peak allocation. Candidate failures are reported, not
+treated as valid gains. This is a text-only probe with no DiT loaded
+and no I2V/CFG claim; timings are not equivalent to full inference.
+No production change until exactness and meaningful speed are shown.
+
+```bash
+python scripts/lingbot_video/benchmark_v100_text_encoder.py
+```
