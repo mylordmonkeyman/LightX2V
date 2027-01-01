@@ -2521,3 +2521,44 @@ git merge --ff-only origin/lingbot-v100-performance
   --control reference-results/performance-phase58-long-r18-vae-history-20270101-165346 \
   --previous reference-results/performance-phase60-long-moe-quants-20270101-192444
 ```
+
+### Phase 60B — W8A16 FP32 post-GEMM channel scaling
+
+Phase 60 channelwise ConvRot applied the FP32 channel scale before GEMM,
+rounding the expanded weights to FP16. That did not test the architectural
+advantage of the earlier WanGP Candidate E approach. Reopen the same
+three authenticated real 97-frame captures, at five repeats per condition,
+with a fresh exact FP16 and G64 anchor plus the following:
+
+- Q8_0-like signed symmetric INT8 G32 (FP16 scale per 32), full-bank
+  and bounded vector8 expansion. This is **not** a GGUF storage format or
+  a benchmark of the WanGP GGUF kernel; scale granularity is the control.
+- Plain and ConvRot channelwise INT8 pre-scaled FP16 controls.
+- Plain and ConvRot channelwise INT8 postscale: expand the raw signed
+  codes exactly to FP16, cuBLAS FP16 GEMM with FP32 compute and output,
+  multiply by a single FP32 output-channel scale, then cast to FP16.
+- Matched postscale with bounded vector8 conversion: one 3 MiB FP16
+  projection workspace per worker, two workers, no expanded full bank.
+  Reuse each scratch on its own stream. The common MoE wrapper gets only
+  scalar-backed shape/dtype views; explicitly verify no hidden full bank.
+
+This is ten conditions, no new video generation, all timing includes
+rotation, conversion and postscale where applicable. Input rotation is
+once before top-8 dispatch, down rotation after expert SwiGLU. The actual
+cuBLAS API requests TensorOp; log fallback calls if default cuBLAS is
+needed. Kernel instruction utilization is not verified without profiling.
+A GPU test checks vector8 conversion and FP32-output GEMM on odd M with
+an unscaled dot product above FP16 range, ensuring the epilogue scales
+before the FP16 cast. Record paired resident/staged times, numerical
+error, allocation peaks and logical weight expansion scratch. This is
+bounded per-projection conversion, not fused tile loading within GEMM.
+Production and Phase 61 remain unchanged pending results.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python \
+  scripts/lingbot_video/benchmark_v100_moe_postscale.py \
+  --previous reference-results/performance-phase50-long-moe-packed-20270101-032314
+```
