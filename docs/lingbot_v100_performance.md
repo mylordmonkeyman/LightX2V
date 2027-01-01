@@ -1901,3 +1901,37 @@ git merge --ff-only origin/lingbot-v100-performance
 Requires the retained Phase 47 hidden build directory and Phase 46
 hidden captures directory. The source transformation has CPU checks;
 CUDA compilation, FP16 diagnostics and timing require the server.
+
+## Phase 47 redo — performance and visual differences
+
+The original Phase 47 stopped timing non-bit-exact kernels. This redo
+uses the same four hash-verified binaries and real 97-frame captures,
+but times all finite candidates, independent of their exactness.
+Records first and repeated output finiteness, repeatability, bit/value
+mismatch counts, relative mismatch fraction, FP16 ULP distribution,
+absolute error, and seven rotating/interleaved kernel-event timings.
+The unchanged production control still must be exact.
+
+Generate fresh matched 832x480, 97-frame, four-step videos for market,
+fox and sailboat for all finite variants (12 videos if all qualify).
+The benchmark-only child entry binds the chosen verified binary to
+the existing eager adapter; production files and default selection
+are unchanged. Reuse validated Phase 44 configs, seeds and prompts;
+keep decoded-nonidentical videos and compare timing irrespective of
+decoded parity. Report decoded RGB24 MAE, RMSE, PSNR, changed channel
+and pixel fractions, max error and per-frame metrics. PSNR is null
+for identical videos. The result directory includes index.html with
+the playable MP4s and JSON summary. This is not automatic adoption.
+Full-video timing uses the existing component/staging profiling and
+does not add a per-attention-call finite check; replay tests finiteness
+on the actual captured call.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_attention_review.py \
+  --previous reference-results/performance-phase47-long-occupancy-20270101-020452 \
+  --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719 \
+  --control reference-results/performance-phase44-long-r18-20261231-235515
+```

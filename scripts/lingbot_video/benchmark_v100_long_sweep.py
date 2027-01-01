@@ -164,7 +164,7 @@ def coverage(log, name):
     return result
 
 
-def run_one(out, config, request, name, gpu, control):
+def run_one(out, config, request, name, gpu, control, inference_module="lightx2v.infer"):
     out.mkdir(parents=True)
     raw, video = out / "candidate.raw.mp4", out / "candidate.mp4"
     request = dict(request, save_result_path=str(raw))
@@ -173,7 +173,7 @@ def run_one(out, config, request, name, gpu, control):
     cli = [
         sys.executable,
         "-m",
-        "lightx2v.infer",
+        inference_module,
         "--model_cls",
         "lingbot_video",
         "--task",
