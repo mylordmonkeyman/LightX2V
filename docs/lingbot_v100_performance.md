@@ -1753,3 +1753,65 @@ git merge --ff-only origin/lingbot-v100-performance
 
 Results are archived as `performance-phase45-long-r18-profile-*.zip`.
 No physical GPU profile has been run in development.
+
+### Phase 45 measured result — dense kernel dominates
+
+Archive `performance-phase45-long-r18-profile-20270101-005612.zip`;
+all three complete and decoded RGB24-exact. Median attention
+44.017 s, of which 39.832 s (90.55%) is the 1CatRT kernel launch
+interval. Effective logical throughput 60.648 TFLOP/s. Q/K/V
+projection 0.838/0.835/0.833 s, output projection 0.828 s,
+layout conversion 0.386 s, Q/K norm/RoPE 0.299 s, metadata
+0.154 s. Expert compute 10.444 s is the next-largest measured
+stage. Do not prioritize small attention epilogue optimizations
+over the dominant kernel. The event times are not exclusive
+hardware counters.
+
+## Phase 46 — actual long attention operands and hardware counters
+
+The vendored D128 noncausal register-P kernel uses 128x128
+tiles, 256 threads and 96 KiB of shared memory, allowing one
+resident CTA/SM on Volta. Before changing arithmetic, determine
+whether issue/warp scheduling, tensor instructions, shared
+memory, cache or HBM activity is limiting the kernel.
+
+Reuse the three exact Phase 44 97-frame controls and their
+18-resident Phase 43 production configuration. Capture the
+first actual post-RoPE Q/K/V and attention output per prompt
+on the accepted eager 1CatRT path, and require the full
+generation's exact decoded RGB24 output. No synthetic or
+shorter sequence substitution. New capture flag is opt-in.
+Keep the large raw tensors locally outside the result ZIP;
+manifest records path, bytes, SHA256, tokens and decoded
+reference. Expect about 1.9 GB total raw inputs.
+
+Separate clean, five-repeat replay (two warmups, exact
+captured FP16 output required) from Nsight Compute replay.
+Profile one matching actual register-P kernel invocation per
+prompt after two warmup launches; collect LaunchStats,
+Occupancy, SpeedOfLight, SchedulerStats, WarpStateStats and
+MemoryWorkloadAnalysis. Clock/cache controls are left alone
+and existing GPU supervision remains active. Archive CSV,
+native .ncu-rep, telemetry and small summaries/videos. Report
+isolated replay and counter overhead separately; isolated
+hardware counters need not match complete production pipeline
+conditions. No automatic changes to kernel binaries or accepted
+config. No additional VRAM floor.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_attention_counters.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515
+```
+
+If Nsight Compute is unavailable or profiling counters are
+restricted, use `--capture-only` for exact captures and clean
+replay. Once counter access is available use
+`--reuse-captures reference-results/<previous-phase46-directory>`
+with the same `--control` to avoid generating again. Do not
+disable the GPU driver's profiling security policy automatically.
+The default launcher discovers ncu in PATH or CUDA 12.9,
+and `--ncu /path/to/ncu` overrides it. GPU/NCU execution
+remains untested in development.

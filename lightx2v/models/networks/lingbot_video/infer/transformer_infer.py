@@ -78,6 +78,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_probed = False
         self.attention_capture_path = config.get("lingbot_attention_capture_path")
         self.attention_captured = False
+        self.capture_eager_attention = config.get("lingbot_capture_eager_attention", False)
+        if self.capture_eager_attention and (not self.attention_capture_path or self.probe_attention):
+            raise ValueError("Eager attention capture requires a capture path and no probe")
         self.qkv_capture_path = config.get("lingbot_qkv_capture_path")
         self.qkv_captured = False
         self.moe_capture_path = config.get("lingbot_moe_capture_path")
@@ -167,6 +170,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             self.attention_layout != "external" or self.graph_attention or self.fused_qkv or self.attention_capture_path or self.qkv_capture_path or self.probe_attention
         ):
             raise ValueError("Detailed attention profiling requires eager 1CatRT, separate QKV and no tensor capture")
+        if self.capture_eager_attention and (self.attention_layout != "external" or self.graph_attention or self.fused_qkv):
+            raise ValueError("Eager attention capture requires the accepted separate-QKV 1CatRT path")
         if self.graph_attention and self.attention_layout != "external":
             raise ValueError("Attention graph requires vendored 1CatRT")
         if self.probe_attention and self.attention_layout != "native":
@@ -222,7 +227,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_layout = "native"
         if (
             self.probe_attention
-            or self.attention_capture_path
+            or (self.attention_capture_path and not self.capture_eager_attention)
             or not self.config.get("cpu_offload", False)
             or not self.config.get("lingbot_video_reference_offload", False)
             or self.config.get("attn_type", "torch_sdpa") != "torch_sdpa"
