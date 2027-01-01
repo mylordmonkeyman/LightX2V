@@ -2381,3 +2381,43 @@ git merge --ff-only origin/lingbot-v100-performance
   --captures reference-results/performance-phase54-long-vae-profile-20270101-051759 \
   --previous reference-results/performance-phase58-long-r18-vae-history-20270101-165346
 ```
+
+### Phase 59 outcome and Phase 60 weight-only quantization pilot
+
+Phase 59 (FP32 VAE upsample layout) is rejected: all three 97-frame
+prompts exhibit small raw and decoded output differences, with median cold
+speedup 0.9995x and warm speedup 1.0008x. Retain Phase 58 production.
+The uploaded archive lacked its closing ZIP directory, but the complete
+embedded summary was recoverable.
+
+Instead of requiring bit identity for every experimental optimization,
+screen weight-only quantization of the routed expert bank. The FP16
+routed experts alone occupy 1.125 GiB per block (54 GiB over 48 blocks).
+Per contiguous 64 weights, compare FP16 with signed symmetric INT8,
+signed symmetric packed INT4 and NF4, including a FP16 group scale.
+The latter formats occupy about 27.84, 14.34 and 14.34 GiB respectively
+across 48 hypothetical compressed expert banks, before other weights,
+activations or expansion workspaces. Volta uses FP16 tensor-core GEMM
+after native SM70 unpacking; this is not direct integer tensor-core GEMM.
+
+Phase 60 is a diagnostic, not a production integration. Reuse the three
+authenticated real 97-frame Phase 50 routed captures. Keep routes,
+activations and two-stream expert compute fixed. Compare serialized
+pinned CPU-to-GPU transfer, GPU unpack, resident execution and staged
+execution (five timings each). Require fresh FP16 exactness; measure
+quantized relative RMSE, cosine similarity, maximum error and repeatability
+without requiring exactness. Encoding is excluded from inference timings.
+The resident replay retains a full FP16 expansion buffer; it does not
+establish actual model residency or overlap gains. One captured block
+cannot establish video fidelity. Advance promising formats into a full
+three-prompt video A/B, including measured end-to-end speed, VRAM,
+decoded deviations and human review before adoption.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python \
+  scripts/lingbot_video/benchmark_v100_moe_quants.py \
+  --previous reference-results/performance-phase50-long-moe-packed-20270101-032314
+```
