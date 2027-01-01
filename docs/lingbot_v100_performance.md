@@ -2050,3 +2050,43 @@ git merge --ff-only origin/lingbot-v100-performance
 ```
 
 Raw captures remain in a hidden sibling directory, outside the ZIP.
+
+### Phase 50 result — retain separate projections
+
+The completed archive performance-phase50-long-moe-packed-20270101-032314.zip
+contains three exact 97-frame controls. Packed-row replay was 0.9826x
+median paired throughput, packed-transposed 0.6584x. Both were finite
+and repeatable but respectively changed 39.47–40.13% and 43.28–44.68%
+of routed outputs (maximum absolute difference 0.5). Reject both:
+no demonstrated benefit even excluding one-time packing.
+
+## Phase 51 — independent expert streams
+
+Reuse the three verified Phase 50 captures (no new model load).
+Expert route counts range 106–8590; median 2297–2336, so most
+individual GEMMs have substantial M. Test whether scheduling
+independent experts across two or four CUDA streams fills
+launch/tile tails; contention or stream overhead can also reduce
+performance. Keep all three original GEMMs, original LUT,
+dispatch and combine. Wait for the caller stream before workers
+read operands and join workers before combine or reuse. Distinct
+experts write disjoint output slices. No change to model defaults.
+
+Compare production with two and four streams, rotating nine
+rounds, recording CUDA event latency covering dispatch through
+combine and worker joins, incremental allocated peak, numerical
+deviation and exactness for every timed call. No new memory
+threshold. Any apparent winner still needs full 97-frame A/B
+videos and integrated VRAM/staging validation. No repeated
+packed or grouped pilots.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_moe_streams.py \
+  --previous reference-results/performance-phase50-long-moe-packed-20270101-032314
+```
+
+The original hidden Phase 50 raw capture directory must remain
+present. Phase 51 archives only results/logs, not the raw operands.
