@@ -15,6 +15,7 @@ from lightx2v.models.networks.lingbot_video.infer.attention_probe import dense_a
 from lightx2v.models.networks.lingbot_video.infer.moe_capture import capture_routed_moe
 from lightx2v.models.networks.lingbot_video.infer.reference_packed import PackedReferenceStorage, packed_layout
 from lightx2v.models.networks.lingbot_video.infer.reference_prefetch import ReferenceBlockPrefetch
+from lightx2v.models.networks.lingbot_video.infer.reference_residency_budget import estimate_residency
 from lightx2v.models.networks.lingbot_video.weights.transformer_weights import LingBotVideoBlockWeights
 from lightx2v.utils.envs import GET_DTYPE
 
@@ -38,6 +39,14 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.init_compile(config)
         count = config.get("lingbot_reference_resident_blocks", 0)
         self.reference_resident_indices = uniform_resident_indices(int(config["depth"]), count)
+        self.reference_auto_residency = config.get("lingbot_reference_auto_residency", False)
+        if type(self.reference_auto_residency) is not bool:
+            raise ValueError("lingbot_reference_auto_residency must be boolean")
+        self.reference_resident_cap = count
+        if self.reference_auto_residency:
+            if count > 18 or int(config["depth"]) != 48:
+                raise ValueError("Automatic residency requires the 48-block model and cap 0..18")
+            self.reference_resident_indices = ()
         self.reference_prefetch = config.get("lingbot_reference_async_prefetch", False)
         self.reference_threaded_prefetch = config.get("lingbot_reference_threaded_prefetch", False)
         if self.reference_threaded_prefetch and not self.reference_prefetch:
@@ -45,7 +54,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if (count or self.reference_prefetch) and not (config.get("cpu_offload", False) and config.get("lingbot_video_reference_offload", False)):
             raise ValueError("LingBot reference residency requires reference CPU block offload")
         self.reference_packed = config.get("lingbot_reference_packed_staging", False)
-        if self.reference_packed and (not self.reference_prefetch or not count):
+        if self.reference_packed and (not self.reference_prefetch or (not count and not self.reference_auto_residency)):
             raise ValueError("Packed staging pilot requires async reference prefetch and positive static residency")
         self.reference_double_host = config.get("lingbot_reference_double_host", False)
         if self.reference_double_host and (not self.reference_packed or not self.reference_threaded_prefetch):
@@ -53,6 +62,18 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.raw_host_pack = config.get("lingbot_raw_host_pack", False)
         if self.raw_host_pack and not self.reference_double_host:
             raise ValueError("Raw host pack pilot requires double host staging")
+        if self.reference_auto_residency and not (
+            self.reference_packed
+            and self.reference_double_host
+            and config.get("lingbot_compact_modulation", False)
+            and config.get("lingbot_v100_moe_expert_streams") == 2
+            and config.get("moe_backend") == "torch_expert_loop"
+            and not config.get("lingbot_v100_moe_parent_stream", False)
+            and self.compute_dtype == torch.float16
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (7, 0)
+        ):
+            raise ValueError("Automatic residency requires Phase 58 SM70 FP16 packed double-host/two-worker compact modulation")
         self.reference_packed_storage = None
         self.reference_resident_blocks = {}
         self.profile_components = config.get("lingbot_profile_components", False)
@@ -533,6 +554,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             finally:
                 self.reference_resident_blocks.clear()
                 self.reference_packed_storage = None
+                if self.reference_auto_residency:
+                    self.reference_resident_indices = ()
             logger.info("LingBot reference resident blocks released")
 
     def infer(self, block_weights, pre_infer_out):
@@ -581,12 +604,29 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             layouts = None
             if self.reference_packed and self.reference_packed_storage is None:
                 layouts = tuple(packed_layout(weights) for weights in cpu_blocks)
-            if (resident_indices or self.reference_prefetch) and not residents:
+            if (resident_indices or self.reference_prefetch) and not residents and (not self.reference_packed or self.reference_packed_storage is None):
                 # In particular, the text encoder has already been offloaded.
                 sizes = [layout.nbytes for layout in layouts] if layouts is not None else [sum(t.numel() * t.element_size() for t in weights.values()) for weights in cpu_blocks]
-                resident_bytes = sum(sizes[i] for i in resident_indices)
                 torch.cuda.empty_cache()
                 free_bytes, _ = torch.cuda.mem_get_info(hidden_states.device)
+                if self.reference_auto_residency:
+                    if (
+                        self.attention_layout != "external"
+                        or getattr(self.external_attention, "__module__", None) != ONECAT_ADAPTER_MODULE
+                        or self.graph_attention
+                        or self.fused_qkv
+                        or any(self.config.get(key, False) for key in ("enable_cfg", "lingbot_shared_cfg_staging"))
+                    ):
+                        raise RuntimeError("Automatic residency is only calibrated for eager non-CFG Phase 58")
+                    plan = estimate_residency(sizes, self.reference_resident_cap, free_bytes, hidden_states.shape[0])
+                    resident_indices = uniform_resident_indices(len(sizes), plan["count"])
+                    self.reference_resident_indices = resident_indices
+                    logger.info("LingBot automatic residency plan: {}", json.dumps(plan, sort_keys=True))
+                    workspace_bytes = plan["workspace_bytes"]
+                else:
+                    # Existing fixed-count memory preflight remains unchanged.
+                    workspace_bytes = (4 if self.compact_modulation else 6) * 2**30
+                resident_bytes = sum(sizes[i] for i in resident_indices)
                 # Reserve space for the largest streamed block and additional
                 # activations/workspace; this is a preflight, not an OOM guarantee.
                 streamed_bytes = max((size for i, size in enumerate(sizes) if i not in resident_indices), default=0)
@@ -595,8 +635,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 # initial driver usage, residents and two slots. For compact
                 # modulation only, 4 GiB provides >2 GiB over that observed
                 # workspace; keep the original preflight for other paths.
-                workspace_gib = 4 if self.compact_modulation else 6
-                if resident_bytes + staging_slots * streamed_bytes + workspace_gib * 2**30 > free_bytes:
+                if resident_bytes + staging_slots * streamed_bytes + workspace_bytes > free_bytes:
                     raise RuntimeError("Insufficient free VRAM for requested LingBot resident blocks; lower lingbot_reference_resident_blocks")
                 logger.info(
                     "LingBot reference residency: count={}, indices={}, resident_GiB={:.3f}, free_GiB={:.3f}",

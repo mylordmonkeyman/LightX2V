@@ -164,7 +164,7 @@ def coverage(log, name):
     return result
 
 
-def run_one(out, config, request, name, gpu, control, inference_module="lightx2v.infer"):
+def run_one(out, config, request, name, gpu, control, inference_module="lightx2v.infer", expected_frames=FRAMES):
     out.mkdir(parents=True)
     raw, video = out / "candidate.raw.mp4", out / "candidate.mp4"
     request = dict(request, save_result_path=str(raw))
@@ -213,13 +213,27 @@ def run_one(out, config, request, name, gpu, control, inference_module="lightx2v
         result.update(driver_peak_used_mib=max(s["used"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples))
         log = log_file.read_text()
         result["numa_policy"] = bench.parse_numa_policy(log, policy)
+        if config.get("lingbot_reference_auto_residency", False):
+            plans = re.findall(r"LingBot automatic residency plan: (.+)", log)
+            if len(plans) != 1:
+                raise RuntimeError("Expected exactly one automatic residency plan")
+            plan = json.loads(plans[0])
+            if plan["cap"] != config["lingbot_reference_resident_blocks"] or not 0 <= plan["count"] <= plan["cap"]:
+                raise RuntimeError("Incorrect automatic resident count")
+            result["residency_plan"] = plan
+            result["resident_blocks"] = plan["count"]
+            placements = re.findall(r"LingBot reference residency: count=\d+, indices=(\[[^\]]*\])", log)
+            expected = [k * 48 // plan["count"] for k in range(plan["count"])]
+            if len(placements) != 1 or json.loads(placements[0]) != expected:
+                raise RuntimeError("Incorrect automatic resident placement")
+            result["resident_indices"] = expected
         result.update(bench.validate_log(log, result["resident_blocks"], False, True, True, True, True, True, True))
         result["coverage"] = coverage(log, name)
         result["owned_checkpoint"] = bench.parse_owned_checkpoint(log)
         result["parallel_checkpoint"] = bench.parse_parallel_checkpoint(log)
         result.update(bench.parse_vae_cache_boundary(log))
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video)], check=True, timeout=30)
-        result["decoded_sha256"] = bench.inspect_video(video, FRAMES)
+        result["decoded_sha256"] = bench.inspect_video(video, expected_frames)
         raw.unlink()
         if control is not None:
             result["matches_control"] = result["decoded_sha256"] == control["decoded_sha256"]
