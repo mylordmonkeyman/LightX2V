@@ -15,7 +15,7 @@ _fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
 _fn.restype = ctypes.c_int
 
 
-def attention(q, k, v, softmax_scale=None, causal=False):
+def attention(q, k, v, softmax_scale=None, causal=False, profile_boundary=None):
     """Full noncausal BSHD attention; the kernel reads contiguous BHSD Q/K/V."""
     if q.ndim != 4 or any(t.shape != q.shape or t.dtype != torch.float16 or t.device != q.device for t in (q, k, v)):
         raise ValueError("1CatRT requires equal-shaped FP16 Q/K/V in BSHD layout")
@@ -26,8 +26,12 @@ def attention(q, k, v, softmax_scale=None, causal=False):
         raise ValueError("1CatRT uses the standard attention scale")
 
     with torch.cuda.device(q.device):
+        if profile_boundary is not None:
+            profile_boundary("attention_qkv_layout")
         qh, kh, vh = (t.transpose(1, 2).contiguous() for t in (q, k, v))
         out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+        if profile_boundary is not None:
+            profile_boundary("attention_kernel")
         rc = _fn(
             qh.data_ptr(),
             kh.data_ptr(),
@@ -40,6 +44,8 @@ def attention(q, k, v, softmax_scale=None, causal=False):
             q.device.index,
             torch.cuda.current_stream(q.device).cuda_stream,
         )
+    if profile_boundary is not None:
+        profile_boundary("attention_backend_return")
     if rc:
         raise RuntimeError(f"1CatRT CUDA error: {rc}")
     return out

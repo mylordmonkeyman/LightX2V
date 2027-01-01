@@ -59,6 +59,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.component_events = []
         self.profile_breakdown = config.get("lingbot_profile_breakdown", False)
         self.profile_expert_breakdown = config.get("lingbot_profile_expert_breakdown", False)
+        self.profile_attention_breakdown = config.get("lingbot_profile_attention_breakdown", False)
+        if self.profile_attention_breakdown and not self.profile_breakdown:
+            raise ValueError("Detailed attention profiling requires breakdown enabled")
         if self.profile_expert_breakdown and not (self.profile_breakdown and config.get("lingbot_v100_native_shared_activation", False)):
             raise ValueError("Detailed expert profiling requires Phase 43 with breakdown enabled")
         self.broadcast_modulation = config.get("lingbot_broadcast_modulation", False)
@@ -160,6 +163,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
+        if self.profile_attention_breakdown and (
+            self.attention_layout != "external" or self.graph_attention or self.fused_qkv or self.attention_capture_path or self.qkv_capture_path or self.probe_attention
+        ):
+            raise ValueError("Detailed attention profiling requires eager 1CatRT, separate QKV and no tensor capture")
         if self.graph_attention and self.attention_layout != "external":
             raise ValueError("Attention graph requires vendored 1CatRT")
         if self.probe_attention and self.attention_layout != "native":
@@ -251,6 +258,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 self.attention_graph = AttentionGraph(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
             result = self.attention_graph(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
             self.graph_attention_calls += 1
+        elif self.profile_attention_breakdown:
+            result = self.external_attention(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False, profile_boundary=self._breakdown_boundary)
         else:
             result = self.external_attention(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), softmax_scale=1 / sqrt(self.head_dim), causal=False)
         if not isinstance(result, torch.Tensor) or result.shape != (1, *q.shape) or result.dtype != q.dtype or result.device != q.device:
@@ -273,7 +282,10 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         for name, start, end in self.breakdown_events:
             entry = stages.setdefault(name, {"calls": 0, "seconds": 0.0})
             entry["calls"] += 1
-            entry["seconds"] += start.elapsed_time(end) / 1000
+            elapsed_ms = start.elapsed_time(end)
+            entry["seconds"] += elapsed_ms / 1000
+            if self.profile_attention_breakdown:
+                entry.setdefault("per_block_ms", []).append(elapsed_ms)
         logger.info("LingBot breakdown profile: {}", json.dumps({"tokens": tokens, "blocks": blocks, "stages": stages}, sort_keys=True))
         self.breakdown_events.clear()
 
@@ -287,7 +299,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             self.fused_qkv_calls += 1
         else:
             q = weights.attn.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
+            if self.profile_attention_breakdown:
+                self._breakdown_boundary("k_projection")
             k = weights.attn.to_k.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
+            if self.profile_attention_breakdown:
+                self._breakdown_boundary("v_projection")
             v = weights.attn.to_v.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         if self.qkv_capture_path and not self.qkv_captured:
             from lightx2v.models.networks.lingbot_video.infer.qkv_capture import capture_qkv
@@ -304,7 +320,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 weights.attn.norm_k.apply(k),
                 rotary_emb,
             )
-        self._breakdown_boundary("attention_backend")
+        self._breakdown_boundary("attention_metadata" if self.profile_attention_breakdown else "attention_backend")
         seq_len = q.shape[0]
         # Only the native backend consumes this CUDA tensor. Avoid the
         # pageable CPU-to-CUDA metadata copy on the external dense path.
@@ -448,7 +464,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             ffn_start = torch.cuda.Event(enable_timing=True)
             ffn_end = torch.cuda.Event(enable_timing=True)
             attn_start.record()
-        self._breakdown_boundary("qkv_projection")
+        self._breakdown_boundary("q_projection" if self.profile_attention_breakdown else "qkv_projection")
         attn_out = self._attention(weights, attn_in, rotary_emb)
         if self.profile_components:
             attn_end.record()

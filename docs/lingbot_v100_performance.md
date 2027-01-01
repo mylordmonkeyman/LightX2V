@@ -1696,3 +1696,60 @@ git merge --ff-only origin/lingbot-v100-performance
 
 No GPU execution in the development workspace. Verify actual
 long-sequence memory, graph support and parity on physical V100.
+
+### Phase 44 measured result — retain Phase 43
+
+Archive `performance-phase44-long-r18-20261231-235515.zip`.
+All 24 generations completed at 97 frames; all 21 candidate
+videos match their respective control's decoded RGB24 hash.
+Median paired total speedups (versus Phase 43): bulk SwiGLU
+0.9998x, attention graph 1.0010x, fused QKV 0.9942x, NUMA
+interleave 0.9767x, 20 residents 0.9842x, metadata bypass
+0.9850x, full Q/K 0.9899x. No candidate warrants adoption.
+18 residents use up to 29094 MiB versus 31494 MiB at 20.
+Bulk SwiGLU reaches 31052 MiB. Three Phase 43 controls have
+median total 100.066 s, DiT 62.269 s, attention 44.025 s,
+FFN 13.451 s. Actual token counts: 39615, 39182, 39190.
+Do not retest these seven candidates merely because they
+are exact. Focus on the dominant dense-attention cost.
+
+## Phase 45 — detailed 97-frame production-path profiling
+
+Reuse all three actual Phase 44 Phase 43 controls (market,
+fox, sailboat), same 832x480 resolution, 97 frames, seed,
+four denoising steps, 18 residents, previous native libraries,
+and eager vendored 1CatRT. Verify the Phase 44 commit, config
+and request fingerprints, actual token counts and all three
+decoded hashes. No rejected features enabled. Only add three
+diagnostic profiling flags. Run each prompt once; verify new
+outputs against its corresponding 97-frame control.
+
+Extend existing adjacent compute-stream CUDA event intervals,
+without per-operation synchronization. Separate Q, K, V
+projection GEMMs, Q/K normalization plus RoPE, metadata,
+BSHD-to-BHSD conversions/output allocation, the actual 1CatRT
+library launch interval, backend return, and attention output
+projection. Also retain the full block/FFN breakdown (router,
+dispatch, expert compute/combine, shared projections,
+activation, down projection, modulation and residuals).
+Save per-block times for all 48 layers and all four steps;
+check 192 intervals per stage per workload and consistent
+totals. Report median per-stage totals and per-call range,
+kernel share, and effective dense logical TFLOP/s based on
+two attention matrix products (not a hardware counter).
+Intervals include any compute-stream gaps/launch latency,
+not exclusively kernel execution; detailed event overhead
+and changing host load mean these timings are diagnostic,
+not final performance comparisons. No changes to kernel
+binaries or accepted configuration. No additional VRAM floor.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_long_profile.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515
+```
+
+Results are archived as `performance-phase45-long-r18-profile-*.zip`.
+No physical GPU profile has been run in development.
