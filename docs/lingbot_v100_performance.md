@@ -2382,7 +2382,7 @@ git merge --ff-only origin/lingbot-v100-performance
   --previous reference-results/performance-phase58-long-r18-vae-history-20270101-165346
 ```
 
-### Phase 59 outcome and Phase 60 weight-only quantization pilot
+### Phase 59 outcome and Phase 60 quantization pilot
 
 Phase 59 (FP32 VAE upsample layout) is rejected: all three 97-frame
 prompts exhibit small raw and decoded output differences, with median cold
@@ -2391,7 +2391,7 @@ The uploaded archive lacked its closing ZIP directory, but the complete
 embedded summary was recoverable.
 
 Instead of requiring bit identity for every experimental optimization,
-screen weight-only quantization of the routed expert bank. The FP16
+screen weight-only and W8A8 quantization of the routed expert bank. The FP16
 routed experts alone occupy 1.125 GiB per block (54 GiB over 48 blocks).
 Per contiguous 64 weights, compare FP16 with signed symmetric INT8,
 signed symmetric packed INT4 and NF4, including a FP16 group scale.
@@ -2400,14 +2400,33 @@ across 48 hypothetical compressed expert banks, before other weights,
 activations or expansion workspaces. Volta uses FP16 tensor-core GEMM
 after native SM70 unpacking; this is not direct integer tensor-core GEMM.
 
+Also compare W8A8: signed symmetric INT8 weights with one FP32 scale
+per output channel, and signed INT8 activations with dynamic FP32
+per-token scales. The same quantized input is shared for gate and up
+projections; SwiGLU remains FP16 and its result is quantized again for
+the down projection. Actual signed INT8 products accumulate into INT32
+via cuBLAS GEMM (where supported) or a native tiled SM70 DP4A fallback.
+No weight expansion into FP16 occurs before these GEMMs. Outputs are
+rescaled to FP16 for the existing activation and combine. The test
+records the integer backend used, checks native quantization and
+integer GEMM against a small exact reference (including the fallback),
+and includes activation quantization and output rescaling in both
+resident and staged timings. W8A8 has no weight-unpack timing; its
+compressed routed bank is about 0.564 GiB per block, 27.08 GiB across
+48 blocks. This is not an INT8 Tensor Core path on V100. The diagnostic
+still retains the original FP16 bank as metadata for the common MoE
+wrapper, so its absolute peak memory cannot establish production
+residency.
+
 Phase 60 is a diagnostic, not a production integration. Reuse the three
 authenticated real 97-frame Phase 50 routed captures. Keep routes,
-activations and two-stream expert compute fixed. Compare serialized
+FP16 activation function and two-stream scheduling fixed; W8A8 changes
+the three expert GEMMs and adds dynamic activation quantization. Compare serialized
 pinned CPU-to-GPU transfer, GPU unpack, resident execution and staged
 execution (five timings each). Require fresh FP16 exactness; measure
 quantized relative RMSE, cosine similarity, maximum error and repeatability
-without requiring exactness. Encoding is excluded from inference timings.
-The resident replay retains a full FP16 expansion buffer; it does not
+without requiring exactness. Offline weight encoding is excluded from inference timings.
+The weight-only resident replay retains a full FP16 expansion buffer; it does not
 establish actual model residency or overlap gains. One captured block
 cannot establish video fidelity. Advance promising formats into a full
 three-prompt video A/B, including measured end-to-end speed, VRAM,

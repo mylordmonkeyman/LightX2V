@@ -1,4 +1,4 @@
-"""Phase 60: real long-video routed MoE weight-only quantization screening."""
+"""Phase 60: real long-video routed MoE weight-only and W8A8 quantization screening."""
 
 import argparse
 import ctypes as ct
@@ -17,7 +17,9 @@ import benchmark_v100_long_profile as profile
 import benchmark_v100_long_sweep as sweep
 import benchmark_v100_residency as bench
 
-NAMES = ("fp16", "int8-g64", "int4-g64", "nf4-g64")
+WEIGHT_ONLY_NAMES = ("fp16", "int8-g64", "int4-g64", "nf4-g64")
+W8A8_NAME = "w8a8-int8-channel-token"
+NAMES = (*WEIGHT_ONLY_NAMES, W8A8_NAME)
 PHASE50_COMMIT = "b2421a29a3c0c9586b0af6851db267d9024f728f"
 GROUP = 64
 REPEATS = 5
@@ -25,19 +27,27 @@ NF4 = (-1.0, -0.6961928, -0.52507305, -0.39491749, -0.28444138, -0.18477343, -0.
 
 
 def packed_bytes(elements, name):
-    if name not in NAMES or elements <= 0 or elements % GROUP:
+    if name not in WEIGHT_ONLY_NAMES or elements <= 0 or elements % GROUP:
         raise ValueError("Expected known format and full groups")
     return elements * 2 if name == "fp16" else elements // (1 if name == "int8-g64" else 2) + elements // GROUP * 2
+
+
+def weight_payload_bytes(shapes, name):
+    elements = sum(math.prod(shape) for shape in shapes)
+    if name == W8A8_NAME:
+        # One signed byte per weight and one FP32 scale per output channel.
+        return elements + 4 * sum(math.prod(shape[:-1]) for shape in shapes)
+    return packed_bytes(elements, name)
 
 
 def encode(weight, name):
     """Quantize per output-row contiguous group, using the *stored* FP16 scale."""
     import torch
 
-    if name not in NAMES[1:] or weight.shape[-1] % GROUP or not weight.is_contiguous() or weight.dtype != torch.float16:
+    if name not in WEIGHT_ONLY_NAMES[1:] or weight.shape[-1] % GROUP or not weight.is_contiguous() or weight.dtype != torch.float16:
         raise ValueError("Expected contiguous FP16 weights with complete input-axis groups")
     groups = weight.view(-1, GROUP)
-    mode = NAMES.index(name) - 1
+    mode = WEIGHT_ONLY_NAMES.index(name) - 1
     codes = torch.empty(groups.shape[0] * (GROUP if mode == 0 else GROUP // 2), device=weight.device, dtype=torch.int8 if mode == 0 else torch.uint8)
     scales = torch.empty(groups.shape[0], device=weight.device, dtype=torch.float16)
     table = torch.tensor(NF4, device=weight.device, dtype=torch.float32)
@@ -87,7 +97,7 @@ class Dequant:
     def __call__(self, codes, scales, out, name):
         import torch
 
-        status = self.call(codes.data_ptr(), scales.data_ptr(), self.table.data_ptr(), out.data_ptr(), out.numel(), NAMES.index(name) - 1, torch.cuda.current_stream().cuda_stream)
+        status = self.call(codes.data_ptr(), scales.data_ptr(), self.table.data_ptr(), out.data_ptr(), out.numel(), WEIGHT_ONLY_NAMES.index(name) - 1, torch.cuda.current_stream().cuda_stream)
         if status:
             raise RuntimeError(f"SM70 dequant launch error: {status}")
 
@@ -114,6 +124,7 @@ def error_metrics(output, reference):
 
 def replay(path, tokens, library):
     import torch
+    from v100_moe_w8a8 import W8A8
 
     from lightx2v.common.ops.moe.fused_moe import TorchExpertLoopFusedMoE
     from lightx2v.models.networks.lingbot_video.infer.v100_moe_activation_lut import NativeMoELUTActivation
@@ -154,6 +165,11 @@ def replay(path, tokens, library):
 
         reports = {}
         for name in NAMES:
+            is_w8a8 = name == W8A8_NAME
+            w8a8 = None
+            if is_w8a8:
+                w8a8 = W8A8(library)
+                w8a8.self_test()
             # Refill immutable FP16 source before quantizing each format.
             copy_all(weights, host)
             torch.cuda.synchronize()
@@ -161,7 +177,7 @@ def replay(path, tokens, library):
             pinned = []
             if name != "fp16":
                 for w in weights:
-                    q, s = encode(w, name)
+                    q, s = w8a8.quant(w) if is_w8a8 else encode(w, name)
                     quant.append((q, s))
                     pinned.extend((q.cpu().pin_memory(), s.cpu().pin_memory()))
                 device_payload = [t for pair in quant for t in pair]
@@ -170,14 +186,22 @@ def replay(path, tokens, library):
                 device_payload, host_payload = weights, host
             torch.cuda.synchronize()
             nbytes = sum(t.numel() * t.element_size() for t in device_payload)
-            if nbytes != packed_bytes(sum(w.numel() for w in weights), name):
+            if nbytes != weight_payload_bytes([w.shape for w in weights], name):
                 raise RuntimeError("Unexpected quantized payload size")
 
             def unpack(quant=quant, name=name):
+                if name == W8A8_NAME:
+                    return
                 for (q, s), w in zip(quant, weights):
                     dequant(q, s, w, name)
 
-            def resident(quant=quant, unpack=unpack):
+            def resident(quant=quant, unpack=unpack, w8a8=w8a8):
+                if w8a8 is not None:
+
+                    def int_runner(*args):
+                        return w8a8.run(*args, banks=quant)
+
+                    return moe.apply(x, ids, scales, route_dispatch=dispatch, route_combine=combine, expert_activation=activation, expert_runner=int_runner)
                 if quant:
                     unpack()
                 return compute()
@@ -186,7 +210,7 @@ def replay(path, tokens, library):
                 copy_all(device_payload, host_payload)
                 return resident()
 
-            if quant:
+            if quant and not is_w8a8:
                 unpack()
                 torch.cuda.synchronize()
                 for (q, s), w in zip(quant, weights):
@@ -207,14 +231,16 @@ def replay(path, tokens, library):
                 reports[name] = {"quality": metrics, "weight_bytes": nbytes}
                 del unpack, resident, staged, quant, pinned, device_payload, host_payload
                 if name != "fp16":
-                    del q, s, w, sample
+                    del q, s, w
+                    if not is_w8a8:
+                        del sample
                 torch.cuda.empty_cache()
                 continue
             ms = {"h2d": [], "unpack": [], "resident": [], "staged": []}
             torch.cuda.reset_peak_memory_stats()
             for _ in range(REPEATS):
                 ms["h2d"].append(timed(lambda d=device_payload, h=host_payload: copy_all(d, h))[0])
-                ms["unpack"].append(timed(unpack)[0] if quant else 0.0)
+                ms["unpack"].append(timed(unpack)[0] if quant and not is_w8a8 else 0.0)
                 elapsed, output = timed(resident)
                 ms["resident"].append(elapsed)
                 del output
@@ -230,10 +256,17 @@ def replay(path, tokens, library):
                 "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
                 "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
             }
+            if is_w8a8:
+                reports[name]["integer_gemm_backends"] = sorted(w8a8.backends)
+                reports[name]["integer_gemm_calls"] = dict(w8a8.backends)
+                reports[name]["activation_quant_and_rescale_included"] = True
+                reports[name]["fp16_metadata_bank_bytes"] = packed_bytes(sum(w.numel() for w in weights), "fp16")
             print(f"{name}: {reports[name]}", flush=True)
             del unpack, resident, staged, quant, pinned, device_payload, host_payload
             if name != "fp16":
-                del q, s, w, sample
+                del q, s, w
+                if not is_w8a8:
+                    del sample
             torch.cuda.empty_cache()
         return {"tokens": tokens, "results": reports}
 
@@ -255,6 +288,8 @@ def overview(results):
             entry["median_speedup_vs_fp16"] = {key: statistics.median(run["fp16"]["median_ms"][key] / run[name]["median_ms"][key] for run in runs) for key in ("resident", "staged", "h2d")}
             entry["max_relative_rmse"] = max(q["relative_rmse"] for q in quality if q["relative_rmse"] is not None)
             entry["min_cosine"] = min(q["cosine"] for q in quality)
+        if name == W8A8_NAME:
+            entry["integer_gemm_backends"] = sorted({backend for row in rows for backend in row.get("integer_gemm_backends", [])})
         report[name] = entry
     return report
 
@@ -290,7 +325,19 @@ def main():
     summary = {"complete": False, "commit": bench.command("git", "-C", str(bench.ROOT), "rev-parse", "HEAD"), "frames": 97, "gpu": gpu, "libraries": hashes, "results": results}
     try:
         library = out / "libv100_moe_weight_dequant.so"
-        cmd = [str(Path(os.environ["CUDA_HOME"]) / "bin/nvcc"), "-O3", "-arch=sm_70", "-shared", "-Xcompiler", "-fPIC", str(Path(__file__).with_name("v100_moe_weight_dequant.cu")), "-o", str(library)]
+        cmd = [
+            str(Path(os.environ["CUDA_HOME"]) / "bin/nvcc"),
+            "-O3",
+            "-arch=sm_70",
+            "-shared",
+            "-Xcompiler",
+            "-fPIC",
+            str(Path(__file__).with_name("v100_moe_weight_dequant.cu")),
+            str(Path(__file__).with_name("v100_moe_w8a8.cu")),
+            "-lcublas",
+            "-o",
+            str(library),
+        ]
         with (out / "build.log").open("w") as log:
             subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
         summary["dequant_sha256"] = captures.sha256_file(library)
