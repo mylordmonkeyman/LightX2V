@@ -38,6 +38,17 @@ PAIRS = {
     "int8-channel-post-bounded": "int8-channel-post",
     "convrot-int8-channel-post-bounded": "convrot-int8-channel-post",
 }
+FUSED_CASES = {
+    "fp16": CASES["fp16"],
+    "int8-channel-post-bounded": CASES["int8-channel-post-bounded"],
+    "int8-channel-fused": (0, False, True, True),
+    "convrot-int8-channel-post-bounded": CASES["convrot-int8-channel-post-bounded"],
+    "convrot-int8-channel-fused": (0, True, True, True),
+}
+FUSED_PAIRS = {
+    "int8-channel-fused": "int8-channel-post-bounded",
+    "convrot-int8-channel-fused": "convrot-int8-channel-post-bounded",
+}
 REPEATS = 5
 
 
@@ -70,9 +81,10 @@ def payload_bytes(shapes, group):
     return elements + 4 * sum(math.prod(s[:-1]) for s in shapes)
 
 
-def replay(path, tokens, library):
+def replay(path, tokens, library, fused_replay=False):
     import torch
     from v100_moe_convrot import ConvRot
+    from v100_moe_fused_w8a16 import FusedW8A16
     from v100_moe_postscale import ExpertRunner, PostScale
 
     from lightx2v.common.ops.moe.fused_moe import TorchExpertLoopFusedMoE
@@ -97,6 +109,10 @@ def replay(path, tokens, library):
         backend, rotation = PostScale(library), ConvRot(library)
         backend.self_test()
         rotation.self_test()
+        fused_backend = FusedW8A16(library) if fused_replay else None
+        if fused_backend is not None:
+            fused_backend.self_test()
+        matched_outputs = {}
 
         def copy_all(device, cpu):
             for d, h in zip(device, cpu):
@@ -111,7 +127,9 @@ def replay(path, tokens, library):
             return start.elapsed_time(end), result
 
         def run_case(name, group, rotate, post, bounded):
-            backend.gemm_counts.clear()
+            fused = name in FUSED_PAIRS
+            selected_backend = fused_backend if fused else backend
+            selected_backend.gemm_counts.clear()
             rotator = rotation if rotate else None
             if bounded:
                 # Shape/dtype-only tensors; the custom runner never reads them.
@@ -151,7 +169,7 @@ def replay(path, tokens, library):
                     else:
                         rotation.unpack_channel(q, s, w)
 
-            custom = ExpertRunner(backend, workers.workers, banks, rotator, post, bounded, group) if post or bounded else None
+            custom = ExpertRunner(selected_backend, workers.workers, banks, rotator, post, bounded, group, fused=fused) if post or bounded else None
 
             def resident():
                 unpack()
@@ -187,6 +205,13 @@ def replay(path, tokens, library):
             if name == "fp16" and not (metrics["finite"] and metrics["exact"] and metrics["repeat_exact"]):
                 raise RuntimeError("Fresh FP16 differs from authenticated production capture")
             digest = hashlib.sha256(a.cpu().numpy().tobytes()).hexdigest()
+            paired_metrics = None
+            if fused_replay and name in FUSED_PAIRS.values():
+                matched_outputs[name] = a.cpu()
+            if fused:
+                matched = matched_outputs.pop(FUSED_PAIRS[name]).to(a.device)
+                paired_metrics = phase60.error_metrics(a, matched)
+                del matched
             del a, b
             report = {
                 "output_sha256": digest,
@@ -195,9 +220,12 @@ def replay(path, tokens, library):
                 "bounded": bounded,
                 "rotation_group": 256 if rotate else 0,
                 "fp32_postscale": post,
-                "requested_gemm": "cublas_fp16_fp32_tensorop" if post else "torch_fp16",
-                "expanded_weight_workspace_bytes": 2 * 768 * 2048 * 2 if bounded else payload_bytes(shapes, None),
+                "requested_gemm": "sm70_fused_wmma" if fused else "cublas_fp16_fp32_tensorop" if post else "torch_fp16",
+                "expanded_weight_workspace_bytes": 0 if fused else 2 * 768 * 2048 * 2 if bounded else payload_bytes(shapes, None),
             }
+            if fused:
+                report["matched_kernel_quality"] = paired_metrics
+                report["global_fp32_accumulator_workspace_bytes"] = 0
             if not metrics["finite"]:
                 return report
             ms = {key: [] for key in ("h2d", "unpack", "resident", "staged")}
@@ -218,23 +246,24 @@ def replay(path, tokens, library):
                 peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
             )
             if post:
-                report["gemm_api_calls"] = dict(backend.gemm_counts)
+                report["gemm_api_calls"] = dict(selected_backend.gemm_counts)
             return report
 
         reports = {}
-        for name, case in CASES.items():
+        pairs = FUSED_PAIRS if fused_replay else PAIRS
+        for name, case in (FUSED_CASES if fused_replay else CASES).items():
             reports[name] = run_case(name, *case)
-            if name in PAIRS:
-                reports[name]["same_output_as_matched"] = reports[name]["output_sha256"] == reports[PAIRS[name]]["output_sha256"]
+            if name in pairs:
+                reports[name]["same_output_as_matched"] = reports[name]["output_sha256"] == reports[pairs[name]]["output_sha256"]
             print(f"{name}: {reports[name]}", flush=True)
             torch.cuda.empty_cache()
         return {"tokens": tokens, "results": reports}
 
 
-def overview(results):
+def overview(results, fused_replay=False):
     runs = [row["replay"]["results"] for row in results.values()]
     out = {}
-    for name in CASES:
+    for name in FUSED_CASES if fused_replay else CASES:
         rows = [run[name] for run in runs]
         quality = [r["quality"] for r in rows]
         record = {
@@ -247,11 +276,16 @@ def overview(results):
             record["median_ms"] = {key: statistics.median(r["median_ms"][key] for r in rows) for key in rows[0]["median_ms"]}
             record["max_relative_rmse"] = max((q["relative_rmse"] for q in quality if q["relative_rmse"] is not None), default=None)
             record["min_cosine"] = min(q["cosine"] for q in quality)
-            for label, control in (("fp16", "fp16"), ("matched", PAIRS.get(name))):
+            for label, control in (("fp16", "fp16"), ("matched", (FUSED_PAIRS if fused_replay else PAIRS).get(name))):
                 if control and all("median_ms" in run[control] for run in runs):
                     record[f"speedup_vs_{label}"] = {key: statistics.median(run[control]["median_ms"][key] / run[name]["median_ms"][key] for run in runs) for key in ("resident", "staged")}
                     if label == "matched":
                         record["matched_control"] = control
+        if fused_replay and name in FUSED_PAIRS:
+            matched = [r.get("matched_kernel_quality") for r in rows]
+            if all(q and q.get("finite") for q in matched):
+                record["max_relative_rmse_vs_matched"] = max((q["relative_rmse"] for q in matched if q["relative_rmse"] is not None), default=None)
+                record["all_exact_vs_matched"] = all(q["exact"] for q in matched)
         out[name] = record
     return out
 
@@ -262,11 +296,12 @@ def main():
     p.add_argument("--replay", type=Path)
     p.add_argument("--tokens", type=int)
     p.add_argument("--library", type=Path)
+    p.add_argument("--fused-replay", action="store_true", help="Replay fused and matched channelwise kernels using an already built library")
     args = p.parse_args()
     if args.replay:
         if not args.tokens or not args.library:
             p.error("--tokens and --library required for replay")
-        print("Phase 60B replay: " + json.dumps(replay(args.replay, args.tokens, args.library), allow_nan=False), flush=True)
+        print("Phase 60B replay: " + json.dumps(replay(args.replay, args.tokens, args.library, fused_replay=args.fused_replay), allow_nan=False), flush=True)
         return
     if not args.previous:
         p.error("--previous required")

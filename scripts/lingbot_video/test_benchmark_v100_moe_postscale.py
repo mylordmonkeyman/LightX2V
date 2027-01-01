@@ -1,7 +1,7 @@
 import importlib.util
 import unittest
 
-from benchmark_v100_moe_postscale import CASES, PAIRS, encode_group, overview, payload_bytes
+from benchmark_v100_moe_postscale import CASES, FUSED_CASES, FUSED_PAIRS, PAIRS, encode_group, overview, payload_bytes
 
 
 class PostscaleTests(unittest.TestCase):
@@ -14,6 +14,25 @@ class PostscaleTests(unittest.TestCase):
         self.assertEqual(payload_bytes(shapes, 0), 605814784)
         for candidate, control in PAIRS.items():
             self.assertEqual(payload_bytes(shapes, CASES[candidate][0]), payload_bytes(shapes, CASES[control][0]))
+
+    def test_fused_matched_cases(self):
+        self.assertEqual(len(FUSED_CASES), 5)
+        for name, control in FUSED_PAIRS.items():
+            self.assertEqual(FUSED_CASES[name], FUSED_CASES[control])
+            self.assertEqual(FUSED_CASES[name][0], 0)
+        rows = {
+            name: {
+                "quality": {"finite": True, "repeat_exact": True, "relative_rmse": 0.01, "cosine": 0.99},
+                "weight_bytes": 100,
+                "expanded_weight_workspace_bytes": 0 if name in FUSED_PAIRS else 10,
+                "median_ms": {"resident": 2 if name in FUSED_PAIRS else 4, "staged": 5},
+            }
+            for name in FUSED_CASES
+        }
+        result = overview({"market": {"replay": {"results": rows}}}, fused_replay=True)
+        for name, control in FUSED_PAIRS.items():
+            self.assertEqual(result[name]["matched_control"], control)
+            self.assertEqual(result[name]["speedup_vs_matched"]["resident"], 2.0)
 
     def test_overview_pairs(self):
         rows = {}

@@ -1,26 +1,41 @@
-"""Phase 61B: full 97-frame compressed-resident G32 INT8 videos."""
+"""Phase 61B: full 97-frame compressed G32 and native fused W8A16 videos."""
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import signal
 import statistics
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
 import benchmark_v100_attention_review as review
 import benchmark_v100_long_profile as profile
 import benchmark_v100_long_sweep as sweep
+import benchmark_v100_moe_postscale as postscale
 import benchmark_v100_moe_streams_video as video
 import benchmark_v100_residency as bench
 import benchmark_v100_vae_history_video as history
 import benchmark_v100_vae_padding_video as padding
+from benchmark_v100_attention_counters import sha256_file
+from benchmark_v100_moe_quants import PHASE50_COMMIT
+from v100_moe_fused_w8a16 import build as build_fused
 
 CONTROL = "phase58-fp16"
-CONFIGURATIONS = (CONTROL, "int8-g32-r18", "int8-g32-r36")
-RESIDENCY = {CONTROL: 18, "int8-g32-r18": 18, "int8-g32-r36": 36}
+CONFIGURATIONS = (
+    CONTROL,
+    "int8-g32-r18",
+    "int8-g32-r36",
+    "int8-channel-fused-r18",
+    "int8-channel-fused-r36",
+    "convrot-int8-channel-fused-r18",
+    "convrot-int8-channel-fused-r36",
+)
+RESIDENCY = {name: 36 if name.endswith("r36") else 18 for name in CONFIGURATIONS}
+FUSED_CONFIGURATIONS = tuple(name for name in CONFIGURATIONS if "-fused-" in name)
 PHASE58_COMMIT = "0a411d5cdb1e043047c62bd3b91e5074db800ebb"
 PHASE60B_COMMIT = "059efea48a72b90b10fee5e3e1ec825d23923f99"
 INSTALLER = "scripts.lingbot_video.phase61b_video_entry"
@@ -63,6 +78,54 @@ def parse_preparation(log, name):
     return {"seconds": float(elapsed), "original_bytes": int(original), "staged_cpu_bytes": int(compact)}
 
 
+def fused_coverage(log, name, activations):
+    rows = [(int(a), int(b)) for a, b in re.findall(r"Phase 61B fused coverage: gemms=(\d+), rotations=(\d+)", log)]
+    if name not in FUSED_CONFIGURATIONS:
+        if rows:
+            raise RuntimeError("Unexpected fused GEMM in control")
+        return rows
+    if len(activations) != 4:
+        raise RuntimeError("Missing routed activation counts")
+    expected = [(3 * (b - a), 48 if name.startswith("convrot-") else 0) for a, b in zip([0] + activations, activations)]
+    if rows != expected or not all(a > 0 for a, _ in rows):
+        raise RuntimeError("Fused GEMMs did not cover every routed projection")
+    return rows
+
+
+def run_fused_replays(out, captures_dir, previous, gpu, library, summary):
+    captures = profile.read_json(captures_dir / "summary.json")
+    if not captures["complete"] or captures["commit"] != PHASE50_COMMIT or captures["frames"] != 97 or captures["gpu"]["uuid"] != gpu["uuid"] or captures["libraries"] != previous["libraries"]:
+        raise RuntimeError("Expected the authenticated Phase 50 long-video captures")
+    for prompt, (anchor, _, tokens) in profile.ANCHORS.items():
+        item = captures["results"][prompt]
+        generation = item["generation"]
+        if not generation["accepted"] or generation["decoded_sha256"] != anchor or generation["coverage"]["tokens"] != tokens:
+            raise RuntimeError(f"{prompt}: incorrect capture provenance")
+        path = Path(item["capture"])
+        if sha256_file(path) != item["capture_sha256"] or item["capture_sha256"] != previous["results"][prompt]["capture_sha256"]:
+            raise RuntimeError(f"{prompt}: capture differs from Phase 60B")
+        work = out / "fused-replay" / prompt
+        work.mkdir(parents=True)
+        log = work / "replay.log"
+        cli = [sys.executable, str(Path(postscale.__file__).resolve()), "--replay", str(path), "--tokens", str(tokens), "--library", str(library), "--fused-replay"]
+        print(f"Matched fused replay: {prompt}", flush=True)
+        samples = bench.supervised_run(cli, log, work / "telemetry.jsonl", sweep.checked_gpu(gpu["uuid"]))
+        rows = [line.removeprefix("Phase 60B replay: ") for line in log.read_text().splitlines() if line.startswith("Phase 60B replay: ")]
+        if len(rows) != 1:
+            raise RuntimeError("Missing fused replay result")
+        replay = json.loads(rows[0])
+        if replay["tokens"] != tokens or set(replay["results"]) != set(postscale.FUSED_CASES):
+            raise RuntimeError("Incomplete fused replay")
+        for name, row in replay["results"].items():
+            if not row["quality"]["finite"] or not row["quality"]["repeat_exact"]:
+                raise RuntimeError(f"{prompt}: nonfinite or nonrepeatable replay: {name}")
+            if name in postscale.FUSED_PAIRS and (row["gemm_api_calls"].get("fused_wmma", 0) <= 0 or row["expanded_weight_workspace_bytes"] or not row["matched_kernel_quality"]["finite"]):
+                raise RuntimeError(f"{prompt}: native fused execution not verified")
+        summary["fused_replays"][prompt] = {"capture_sha256": item["capture_sha256"], "driver_peak_used_mib": max(s["used"] for s in samples), "replay": replay}
+        sweep.write_json(out / "summary.json", summary)
+    summary["fused_replay_overview"] = postscale.overview(summary["fused_replays"], fused_replay=True)
+
+
 def comparison(results):
     report = {}
     for name in CONFIGURATIONS:
@@ -78,13 +141,14 @@ def comparison(results):
 
 def save(out, summary):
     summary["quant_comparison"] = comparison(summary["results"])
-    video.save(out, summary, CONFIGURATIONS, CONTROL, "Phase 61B — compressed-resident G32 expert quantization")
+    video.save(out, summary, CONFIGURATIONS, CONTROL, "Phase 61B — G32 and fused W8A16 expert quantization")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", type=Path, required=True)
     parser.add_argument("--previous", type=Path, required=True)
+    parser.add_argument("--captures", type=Path, default=bench.ROOT / "reference-results/performance-phase50-long-moe-packed-20270101-032314")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, bench.interrupted)
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(bench.ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
@@ -124,7 +188,7 @@ def main():
         ):
             raise RuntimeError(f"{prompt}: invalid Phase 58 control provenance")
         references[prompt] = (request, row, root / "candidate.mp4")
-    out = bench.ROOT / "reference-results" / f"performance-phase61b-long-moe-g32-residency-{datetime.now():%Y%m%d-%H%M%S}"
+    out = bench.ROOT / "reference-results" / f"performance-phase61b-long-moe-fused-residency-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
     results = {prompt: {} for prompt in references}
     summary = {
@@ -136,16 +200,25 @@ def main():
         "quant_library_sha256": digest,
         "configurations": CONFIGURATIONS,
         "results": results,
+        "fused_replays": {},
         "source_control": str(args.control.resolve()),
         "source_replay": str(args.previous.resolve()),
     }
     try:
+        fused_library = (out / "libv100_moe_fused_w8a16.so").resolve()
+        build_fused(fused_library, os.environ["CUDA_HOME"], out / "fused-build.log")
+        fused_digest = hashlib.sha256(fused_library.read_bytes()).hexdigest()
+        summary["fused_library_sha256"] = fused_digest
+        run_fused_replays(out, args.captures, previous, gpu, fused_library, summary)
         for i, (prompt, name) in enumerate(video.schedule(references, CONFIGURATIONS), 1):
             request, anchor, control_video = references[prompt]
             work = out / prompt / name
             if name != CONTROL:
-                os.environ.update(LINGBOT_PHASE61B_RESIDENT=str(RESIDENCY[name]), LINGBOT_PHASE61_LIBRARY=str(library), LINGBOT_PHASE61_LIBRARY_SHA256=digest)
-            print(f"[{i}/9] {prompt}: {name}", flush=True)
+                selected_library, selected_digest = (fused_library, fused_digest) if name in FUSED_CONFIGURATIONS else (library, digest)
+                os.environ.update(
+                    LINGBOT_PHASE61B_VARIANT=name, LINGBOT_PHASE61B_RESIDENT=str(RESIDENCY[name]), LINGBOT_PHASE61_LIBRARY=str(selected_library), LINGBOT_PHASE61_LIBRARY_SHA256=selected_digest
+                )
+            print(f"[{i}/{len(references) * len(CONFIGURATIONS)}] {prompt}: {name}", flush=True)
             r = sweep.run_one(work, dict(preset, lingbot_reference_resident_blocks=RESIDENCY[name]), request, name, gpu, anchor, inference_module="lightx2v.infer" if name == CONTROL else INSTALLER)
             results[prompt][name] = r
             candidate = work / "candidate.mp4"
@@ -163,6 +236,7 @@ def main():
                     if pass_coverage != expected:
                         raise RuntimeError("Incorrect Phase 61B per-pass compact binding/execution coverage")
                     r["quant_pass_coverage"] = pass_coverage
+                    r["fused_coverage"] = fused_coverage(log, name, r["coverage"]["routed_activation"])
                     r["dit_without_encoding_s"] = r["timings_s"]["Run DiT"][0] - r["quant_preparation"]["seconds"]
                     if r["dit_without_encoding_s"] <= 0:
                         raise RuntimeError("Invalid preparation timing")
@@ -183,9 +257,17 @@ def main():
                 raise RuntimeError(f"{prompt}: fresh Phase 58 control failed")
         summary["residency_exact"] = {
             prompt: (
-                group["int8-g32-r18"]["decoded_sha256"] == group["int8-g32-r36"]["decoded_sha256"]
-                if all(group[name].get("valid_measurement") for name in CONFIGURATIONS[1:]) else None
+                group["int8-g32-r18"]["decoded_sha256"] == group["int8-g32-r36"]["decoded_sha256"] if all(group[name].get("valid_measurement") for name in ("int8-g32-r18", "int8-g32-r36")) else None
             )
+            for prompt, group in results.items()
+        }
+        summary["fused_residency_exact"] = {
+            prompt: {
+                prefix: (
+                    group[f"{prefix}-r18"]["decoded_sha256"] == group[f"{prefix}-r36"]["decoded_sha256"] if all(group[f"{prefix}-r{count}"].get("valid_measurement") for count in (18, 36)) else None
+                )
+                for prefix in ("int8-channel-fused", "convrot-int8-channel-fused")
+            }
             for prompt, group in results.items()
         }
         summary["complete"] = True

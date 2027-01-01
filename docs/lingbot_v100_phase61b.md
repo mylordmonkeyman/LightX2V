@@ -33,3 +33,38 @@ git merge --ff-only origin/lingbot-v100-performance
 ```
 
 Open index.html inside performance-phase61b-long-moe-g32-residency-*.
+
+## Expanded Phase 61B: true fused SM70 W8A16
+
+The updated driver first builds `v100_moe_fused_w8a16.cu` for SM70,
+disassembles it, and requires HMMA in both tile specializations. It uses
+native CUDA WMMA (FP16 operands, FP32 accumulation): cooperative INT8
+tile conversion into shared memory, no global expanded weight matrix,
+and one FP32 output-row scale applied before the final FP16 cast.
+Short M uses a 32x64 CTA and normal M uses 64x64, both with K tiles of 32.
+The output tile reuses operand shared memory after the last CTA barrier.
+There is no cuBLAS fallback or global FP32 accumulator for this variant.
+ConvRot retains its existing separate activation rotation.
+
+First replay the three authenticated Phase 50 long-video captures with
+fresh FP16 and paired bounded channelwise postscale controls for both
+unrotated and ConvRot weights. Quantization is identical for each pair.
+Report resident/staged median times over five repeats, matched-kernel
+numerical error and FP16 deviation, and launch counts. Record SASS and
+ptxas resource statistics for the new kernel. Static HMMA evidence is not
+a measurement of Tensor Core occupancy or throughput. No performance
+gate prevents a finite, repeatable fused candidate from producing videos.
+
+The full-video stage now includes seven configurations (21 videos):
+FP16 R18, bounded G32 R18/R36, fused channel INT8 R18/R36 and fused
+ConvRot channel INT8 R18/R36. Fused launch counts must equal three times
+the number of executed expert activations per pass, and ConvRot must
+rotate the dispatch once per block. Compare decoded video quality with
+FP16 and decoded hashes between the same format at R18/R36. All are
+experimental.
+
+The original command also works if the Phase 50 captures remain at the
+original paths. Explicitly specifying `--captures
+reference-results/performance-phase50-long-moe-packed-20270101-032314`
+is supported. The result folder is now
+`performance-phase61b-long-moe-fused-residency-*`.

@@ -73,12 +73,15 @@ class PostScale:
 class ExpertRunner:
     """Same two-stream expert loop; optional per-worker reusable weight scratch."""
 
-    def __init__(self, backend, workers, banks, rotation, postscale, bounded, group):
+    def __init__(self, backend, workers, banks, rotation, postscale, bounded, group, fused=False):
         import torch
 
         self.backend, self.workers, self.banks = backend, workers, banks
         self.rotation, self.postscale, self.bounded, self.group = rotation, postscale, bounded, group
-        self.scratch = [torch.empty(768 * 2048, device="cuda", dtype=torch.float16) for _ in workers] if bounded else []
+        self.fused = fused
+        if fused and (group != 0 or not postscale or not bounded):
+            raise ValueError("Fused runner requires channelwise bounded postscale")
+        self.scratch = [torch.empty(768 * 2048, device="cuda", dtype=torch.float16) for _ in workers] if bounded and not fused else []
 
     def __call__(self, moe, permuted, unused, counts, expert_activation):
         import torch
@@ -93,6 +96,8 @@ class ExpertRunner:
         def project(x, expert, which, worker, out=None):
             q, scale = self.banks[which]
             s = scale[expert]
+            if self.fused:
+                return self.backend.fused_linear(x, q[expert], s, out)
             if self.bounded:
                 w = self.scratch[worker].view_as(q[expert])
                 self.backend.expand(q[expert], s, w, self.group)
