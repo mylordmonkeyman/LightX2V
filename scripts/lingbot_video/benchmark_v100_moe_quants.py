@@ -1,4 +1,4 @@
-"""Phase 60: real long-video routed MoE weight-only and W8A8 quantization screening."""
+"""Phase 60: real long-video routed MoE weight-only, W8A8 and ConvRot quantization screening."""
 
 import argparse
 import ctypes as ct
@@ -19,7 +19,9 @@ import benchmark_v100_residency as bench
 
 WEIGHT_ONLY_NAMES = ("fp16", "int8-g64", "int4-g64", "nf4-g64")
 W8A8_NAME = "w8a8-int8-channel-token"
-NAMES = (*WEIGHT_ONLY_NAMES, W8A8_NAME)
+CHANNEL_NAME = "int8-channel"
+ROTATED_BASES = (CHANNEL_NAME, "int8-g64", "int4-g64", W8A8_NAME)
+NAMES = ("fp16", "int8-g64", "convrot-int8-g64", "int4-g64", "convrot-int4-g64", "nf4-g64", CHANNEL_NAME, "convrot-" + CHANNEL_NAME, W8A8_NAME, "convrot-" + W8A8_NAME)
 PHASE50_COMMIT = "b2421a29a3c0c9586b0af6851db267d9024f728f"
 GROUP = 64
 REPEATS = 5
@@ -33,8 +35,9 @@ def packed_bytes(elements, name):
 
 
 def weight_payload_bytes(shapes, name):
+    name = name.removeprefix("convrot-")
     elements = sum(math.prod(shape) for shape in shapes)
-    if name == W8A8_NAME:
+    if name in (CHANNEL_NAME, W8A8_NAME):
         # One signed byte per weight and one FP32 scale per output channel.
         return elements + 4 * sum(math.prod(shape[:-1]) for shape in shapes)
     return packed_bytes(elements, name)
@@ -44,8 +47,8 @@ def encode(weight, name):
     """Quantize per output-row contiguous group, using the *stored* FP16 scale."""
     import torch
 
-    if name not in WEIGHT_ONLY_NAMES[1:] or weight.shape[-1] % GROUP or not weight.is_contiguous() or weight.dtype != torch.float16:
-        raise ValueError("Expected contiguous FP16 weights with complete input-axis groups")
+    if name not in WEIGHT_ONLY_NAMES[1:] or weight.shape[-1] % GROUP or not weight.is_contiguous() or weight.dtype not in (torch.float16, torch.float32):
+        raise ValueError("Expected contiguous FP16/FP32 weights with complete input-axis groups")
     groups = weight.view(-1, GROUP)
     mode = WEIGHT_ONLY_NAMES.index(name) - 1
     codes = torch.empty(groups.shape[0] * (GROUP if mode == 0 else GROUP // 2), device=weight.device, dtype=torch.int8 if mode == 0 else torch.uint8)
@@ -68,6 +71,25 @@ def encode(weight, name):
             packed = q[:, 0::2] | (q[:, 1::2] << 4)
             codes[start * (GROUP // 2) : end * (GROUP // 2)].copy_(packed.flatten())
     return codes, scales
+
+
+def encode_channel(weight):
+    """Shared offline per-output-channel scale for matched ConvRot and plain pilots."""
+    import torch
+
+    if not weight.is_contiguous() or weight.dtype not in (torch.float16, torch.float32):
+        raise ValueError("Expected contiguous floating expert weights")
+    rows = weight.view(-1, weight.shape[-1])
+    q = torch.empty_like(weight, dtype=torch.int8)
+    scales = torch.empty(weight.shape[:-1], dtype=torch.float32, device=weight.device)
+    for start in range(0, rows.shape[0], 8192):
+        end = min(start + 8192, rows.shape[0])
+        x = rows[start:end].float()
+        scale = x.abs().amax(dim=1) / 127
+        scales.view(-1)[start:end].copy_(scale)
+        denom = torch.where(scale > 0, scale, 1.0).unsqueeze(1)
+        q.view_as(rows)[start:end].copy_((x / denom).round().clamp(-127, 127).to(torch.int8))
+    return q, scales
 
 
 def reference_unpack(codes, scales, name):
@@ -124,6 +146,7 @@ def error_metrics(output, reference):
 
 def replay(path, tokens, library):
     import torch
+    from v100_moe_convrot import ConvRot
     from v100_moe_w8a8 import W8A8
 
     from lightx2v.common.ops.moe.fused_moe import TorchExpertLoopFusedMoE
@@ -147,6 +170,8 @@ def replay(path, tokens, library):
         moe = TorchExpertLoopFusedMoE(weights[0], weights[2], "swiglu", fc1_gate_weight=weights[1])
         dispatch, combine, activation, workers = NativeMoEDispatch(), NativeCombine(), NativeMoELUTActivation(), ConcurrentMoEExperts(2)
         dequant = Dequant(library)
+        convrot = ConvRot(library)
+        convrot.self_test()
 
         def compute():
             return moe.apply(x, ids, scales, route_dispatch=dispatch, route_combine=combine, expert_activation=activation, expert_runner=workers)
@@ -165,7 +190,11 @@ def replay(path, tokens, library):
 
         reports = {}
         for name in NAMES:
-            is_w8a8 = name == W8A8_NAME
+            base = name.removeprefix("convrot-")
+            rotated = name != base
+            is_w8a8 = base == W8A8_NAME
+            channel = base in (CHANNEL_NAME, W8A8_NAME)
+            rotator = convrot if rotated else None
             w8a8 = None
             if is_w8a8:
                 w8a8 = W8A8(library)
@@ -177,7 +206,9 @@ def replay(path, tokens, library):
             pinned = []
             if name != "fp16":
                 for w in weights:
-                    q, s = w8a8.quant(w) if is_w8a8 else encode(w, name)
+                    source = convrot.rotate(w, fp32=True) if rotated else w
+                    q, s = encode_channel(source) if channel else encode(source, base)
+                    del source
                     quant.append((q, s))
                     pinned.extend((q.cpu().pin_memory(), s.cpu().pin_memory()))
                 device_payload = [t for pair in quant for t in pair]
@@ -189,21 +220,31 @@ def replay(path, tokens, library):
             if nbytes != weight_payload_bytes([w.shape for w in weights], name):
                 raise RuntimeError("Unexpected quantized payload size")
 
-            def unpack(quant=quant, name=name):
-                if name == W8A8_NAME:
+            def unpack(quant=quant, base=base, channel=channel):
+                if base == W8A8_NAME:
                     return
                 for (q, s), w in zip(quant, weights):
-                    dequant(q, s, w, name)
+                    if channel:
+                        convrot.unpack_channel(q, s, w)
+                    else:
+                        dequant(q, s, w, base)
 
-            def resident(quant=quant, unpack=unpack, w8a8=w8a8):
+            def resident(quant=quant, unpack=unpack, w8a8=w8a8, rotator=rotator):
+                inp = rotator.rotate(x) if rotator else x
                 if w8a8 is not None:
 
                     def int_runner(*args):
-                        return w8a8.run(*args, banks=quant)
+                        return w8a8.run(*args, banks=quant, rotate=rotator.rotate if rotator else None)
 
-                    return moe.apply(x, ids, scales, route_dispatch=dispatch, route_combine=combine, expert_activation=activation, expert_runner=int_runner)
+                    return moe.apply(inp, ids, scales, route_dispatch=dispatch, route_combine=combine, expert_activation=activation, expert_runner=int_runner)
                 if quant:
                     unpack()
+                if rotator is not None:
+
+                    def rotated_runner(*args):
+                        return rotator.run_fp16(*args, workers=workers.workers)
+
+                    return moe.apply(inp, ids, scales, route_dispatch=dispatch, route_combine=combine, expert_activation=activation, expert_runner=rotated_runner)
                 return compute()
 
             def staged(device_payload=device_payload, host_payload=host_payload, resident=resident):
@@ -214,8 +255,13 @@ def replay(path, tokens, library):
                 unpack()
                 torch.cuda.synchronize()
                 for (q, s), w in zip(quant, weights):
-                    count = 64 * GROUP
-                    sample = reference_unpack(q[: count if name == "int8-g64" else count // 2], s[:64], name)
+                    if channel:
+                        k = w.shape[-1]
+                        sample = (q.view(-1, k)[:4].float() * s.view(-1)[:4, None]).half().flatten()
+                        count = sample.numel()
+                    else:
+                        count = 64 * GROUP
+                        sample = reference_unpack(q[: count if base == "int8-g64" else count // 2], s[:64], base)
                     if not torch.equal(sample, w.view(-1)[:count]):
                         raise RuntimeError(f"{name}: native unpack differs from reference")
             output = staged()
@@ -236,11 +282,17 @@ def replay(path, tokens, library):
                         del sample
                 torch.cuda.empty_cache()
                 continue
-            ms = {"h2d": [], "unpack": [], "resident": [], "staged": []}
+            ms = {"h2d": [], "unpack": [], "input_rotation": [], "resident": [], "staged": []}
             torch.cuda.reset_peak_memory_stats()
             for _ in range(REPEATS):
                 ms["h2d"].append(timed(lambda d=device_payload, h=host_payload: copy_all(d, h))[0])
                 ms["unpack"].append(timed(unpack)[0] if quant and not is_w8a8 else 0.0)
+                if rotated:
+                    elapsed, rotated_x = timed(lambda: convrot.rotate(x))
+                    del rotated_x
+                    ms["input_rotation"].append(elapsed)
+                else:
+                    ms["input_rotation"].append(0.0)
                 elapsed, output = timed(resident)
                 ms["resident"].append(elapsed)
                 del output
@@ -249,6 +301,8 @@ def replay(path, tokens, library):
                 del output
             reports[name] = {
                 "quality": metrics,
+                "rotation_group": 256 if rotated else 0,
+                "matched_unrotated": base if rotated else None,
                 "weight_bytes": nbytes,
                 "compression_vs_fp16": packed_bytes(sum(w.numel() for w in weights), "fp16") / nbytes,
                 "median_ms": {key: statistics.median(values) for key, values in ms.items()},
@@ -284,12 +338,22 @@ def overview(results):
             "weight_bytes_per_block": rows[0]["weight_bytes"],
         }
         if all("median_ms" in row for row in rows):
-            entry["median_ms"] = {key: statistics.median(row["median_ms"][key] for row in rows) for key in ("h2d", "unpack", "resident", "staged")}
+            entry["median_ms"] = {key: statistics.median(row["median_ms"][key] for row in rows) for key in ("h2d", "unpack", "input_rotation", "resident", "staged")}
             entry["median_speedup_vs_fp16"] = {key: statistics.median(run["fp16"]["median_ms"][key] / run[name]["median_ms"][key] for run in runs) for key in ("resident", "staged", "h2d")}
-            entry["max_relative_rmse"] = max(q["relative_rmse"] for q in quality if q["relative_rmse"] is not None)
+            entry["max_relative_rmse"] = max((q["relative_rmse"] for q in quality if q["relative_rmse"] is not None), default=None)
             entry["min_cosine"] = min(q["cosine"] for q in quality)
-        if name == W8A8_NAME:
+        if name.removeprefix("convrot-") == W8A8_NAME:
             entry["integer_gemm_backends"] = sorted({backend for row in rows for backend in row.get("integer_gemm_backends", [])})
+        if name.startswith("convrot-"):
+            base = name.removeprefix("convrot-")
+            entry["matched_unrotated"] = base
+            pairs = [(run[base], run[name]) for run in runs]
+            if all("median_ms" in plain and "median_ms" in rot for plain, rot in pairs):
+                entry["median_speedup_vs_unrotated"] = {key: statistics.median(plain["median_ms"][key] / rot["median_ms"][key] for plain, rot in pairs) for key in ("resident", "staged")}
+                entry["relative_rmse_change_vs_unrotated"] = [
+                    rot["quality"]["relative_rmse"] - plain["quality"]["relative_rmse"] if rot["quality"]["relative_rmse"] is not None and plain["quality"]["relative_rmse"] is not None else None
+                    for plain, rot in pairs
+                ]
         report[name] = entry
     return report
 
@@ -334,6 +398,7 @@ def main():
             "-fPIC",
             str(Path(__file__).with_name("v100_moe_weight_dequant.cu")),
             str(Path(__file__).with_name("v100_moe_w8a8.cu")),
+            str(Path(__file__).with_name("v100_moe_convrot.cu")),
             "-lcublas",
             "-o",
             str(library),

@@ -1,7 +1,8 @@
 import importlib.util
 import unittest
 
-from benchmark_v100_moe_quants import W8A8_NAME, WEIGHT_ONLY_NAMES, encode, packed_bytes, reference_unpack, weight_payload_bytes
+from benchmark_v100_moe_quants import CHANNEL_NAME, NAMES, ROTATED_BASES, W8A8_NAME, WEIGHT_ONLY_NAMES, encode, encode_channel, packed_bytes, reference_unpack, weight_payload_bytes
+from v100_moe_convrot import hadamard256
 
 
 class QuantTests(unittest.TestCase):
@@ -20,6 +21,29 @@ class QuantTests(unittest.TestCase):
         self.assertEqual(weight_payload_bytes(shapes, W8A8_NAME), 605814784)
         self.assertEqual(weight_payload_bytes(shapes, "fp16"), 1207959552)
         self.assertEqual(weight_payload_bytes([(2, 64)], W8A8_NAME), 136)
+
+    def test_matched_rotation_payloads(self):
+        shapes = [(128, 768, 2048), (128, 768, 2048), (128, 2048, 768)]
+        self.assertEqual(len(NAMES), 10)
+        self.assertEqual(len(set(NAMES)), len(NAMES))
+        for base in ROTATED_BASES:
+            self.assertIn(base, NAMES)
+            self.assertEqual(weight_payload_bytes(shapes, base), weight_payload_bytes(shapes, "convrot-" + base))
+        self.assertEqual(weight_payload_bytes(shapes, CHANNEL_NAME), 605814784)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_rotation_math_and_channel_quant(self):
+        import torch
+
+        h = hadamard256()
+        self.assertTrue(torch.equal(h @ h.T, torch.eye(256)))
+        x = ((torch.arange(512) % 13) - 6).float().reshape(2, 256)
+        w = ((torch.arange(768) % 31) - 15).float().reshape(3, 256)
+        rotated = w @ h
+        self.assertTrue(torch.equal(x @ w.T, (x @ h) @ rotated.T))
+        q, scale = encode_channel(rotated)
+        self.assertEqual(q.numel() + 4 * scale.numel(), weight_payload_bytes([w.shape], CHANNEL_NAME))
+        self.assertLessEqual((q.float() * scale[:, None] - rotated).abs().max().item(), scale.max().item() / 2 + 1e-5)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
     def test_group_quant(self):

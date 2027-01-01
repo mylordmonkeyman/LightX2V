@@ -68,7 +68,7 @@ class W8A8:
             raise RuntimeError(f"W8A8 output rescale failed: {status}")
         return out
 
-    def run(self, moe, permuted, unused, counts, expert_activation, banks):
+    def run(self, moe, permuted, unused, counts, expert_activation, banks, rotate=None):
         import torch
 
         # Same parent joins and two worker streams as the FP16 production replay.
@@ -88,6 +88,8 @@ class W8A8:
                         projected = self.linear(a, a_scale, up[i], us[i])
                         g = self.linear(a, a_scale, gate[i], gs[i])
                         activated = expert_activation(projected, g)
+                        if rotate is not None:
+                            activated = rotate(activated)
                         q, scale = self.quant(activated)
                         self.linear(q, scale, down[i], ds[i], out=result[start:end])
                         del a, a_scale, projected, g, activated, q, scale

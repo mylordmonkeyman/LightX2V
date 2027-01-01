@@ -2418,6 +2418,33 @@ still retains the original FP16 bank as metadata for the common MoE
 wrapper, so its absolute peak memory cannot establish production
 residency.
 
+Phase 60 is further expanded to ten configurations:
+FP16; INT8 G64; INT4 G64; NF4 G64; W8A8 channel/token; INT8
+channelwise W8A16; and the four matched ConvRot variants (INT8
+channelwise, INT8 G64, INT4 G64, W8A8 channel/token).
+The ConvRot transform uses the WanGP regular normalized 4x4 Hadamard
+Kronecker product, H256, on the input axis. The 2048-wide gate/up
+and 768-wide down input dimensions are both multiples of 256. Rotate
+weights in FP32 before quantizing; each comparison preserves the
+same quantization scale layout and arithmetic as its plain control.
+For W8A16 channelwise, this diagnostic unpacks scaled weights to
+FP16 before the original FP16 GEMMs, rather than importing the
+WanGP Candidate E unscaled-weight GEMM/FP32 epilogue. The goal is
+to isolate rotation first, not claim a full optimized WanGP port.
+
+The native SM70 rotation computes its four radix-4 stages in FP32.
+Input activations are rotated once per original token before native
+top-8 dispatch, with FP16 storage at that dispatch boundary. The
+original routing choices and combine weights remain unchanged.
+For down projection, rotate each expert's FP16 SwiGLU result; W8A8
+then dynamically quantizes it before its actual INT8 GEMM. Standalone
+input rotation timings are diagnostic only; complete resident/staged
+timings include both input and down rotations. The replay tests the
+native transform against the dense matching matrix on a full basis
+and a multi-group sample. It reports quality and speed versus both
+FP16 and the matched unrotated quant, without requiring bit identity.
+No checkpoint conversion or production config changes are made here.
+
 Phase 60 is a diagnostic, not a production integration. Reuse the three
 authenticated real 97-frame Phase 50 routed captures. Keep routes,
 FP16 activation function and two-stream scheduling fixed; W8A8 changes
