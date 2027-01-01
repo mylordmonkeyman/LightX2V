@@ -1861,3 +1861,43 @@ git merge --ff-only origin/lingbot-v100-performance
 
 The source transformation is CPU-tested against the pinned source.
 CUDA compilation and numerical/speed validation require the server.
+
+## Phase 48 — diagnose parity failures and direct staging
+
+Phase 47 compiled all three pilots, but all three were finite and
+non-bit-exact on all three long captures; none was timed or adopted.
+The separate K/V variant used 191 registers/thread, the alias variant
+190, and the alias with launch bounds 2 used 128 with 252 bytes
+spill stores and 264 bytes spill loads (D128 compiler reports).
+Production median times were 209.76, 206.94 and 206.62 ms.
+
+Phase 48 replays the rejected libraries **only for diagnosis**, never
+performance selection. Hash-check them and the original 97-frame
+captures. Recompile the unchanged vendor source as a separate control
+to distinguish compiler/toolchain effects from source changes.
+Report bit and numerical mismatch counts, signed-zero differences
+(the difference between those counts for finite values), mean/max
+absolute error, FP16 ULP histogram, row-mod-16 and head counts,
+and repeatability. Do not relax production parity.
+
+Test one new direct-staging pilot: retain 64 query rows, 128 keys,
+48 KiB shared K/V and launch bounds (256,2), but eliminate the live
+K/V prefetch arrays by loading vector segments directly into shared
+memory after the preceding consumers finish. This may lower spilling
+at the expense of prefetch overlap; measure only if bit-exact and
+repeatable, and then require parity again after interleaved timing.
+No modifications to the accepted production library. No added VRAM
+floor; no full video regeneration or privileged profiling required.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_attention_diagnostics.py \
+  --previous reference-results/performance-phase47-long-occupancy-20270101-020452 \
+  --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719
+```
+
+Requires the retained Phase 47 hidden build directory and Phase 46
+hidden captures directory. The source transformation has CPU checks;
+CUDA compilation, FP16 diagnostics and timing require the server.
