@@ -2248,3 +2248,31 @@ git merge --ff-only origin/lingbot-v100-performance
 /opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_vae_padding.py \
   --previous reference-results/performance-phase54-long-vae-profile-20270101-051759
 ```
+
+### Phase 56: integrated implicit spatial padding
+
+Phase 55 actual 97-frame latents showed that explicit channels-last
+conversion alone had no speed benefit (0.997x warm). Implicit spatial
+padding plus channels-last was bit-exact for all three prompts and
+all repeats (identical float frames and decoded RGB24 hashes), with
+1.040x median cold and 1.038x median warm speedups (~0.45–0.50 s saved
+per decode) and 42 MiB less driver peak memory in isolated replay.
+
+Move the exact replay implementation into a shared decoder helper and
+enable it only through the opt-in `lingbot_vae_implicit_spatial_padding`
+flag, requiring the existing SM70 mixed FP16 Conv3d path. The Phase 52
+accepted preset remains unchanged. The Phase 56 candidate preset changes
+only that flag. Compare fresh end-to-end Phase 52 controls and candidates
+for all three 97-frame prompts, with alternating run order, verifying
+all expected 33 causal Conv3d configurations, 192 expert stream calls,
+decoded hashes, video metrics and per-stage timing. Archive all six
+videos and telemetry. No additional GPU memory guard.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_vae_padding_video.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515 \
+  --previous reference-results/performance-phase55-long-vae-padding-20270101-053352
+```
