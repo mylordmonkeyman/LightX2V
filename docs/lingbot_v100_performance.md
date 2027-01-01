@@ -1815,3 +1815,49 @@ disable the GPU driver's profiling security policy automatically.
 The default launcher discovers ncu in PATH or CUDA 12.9,
 and `--ncu /path/to/ncu` overrides it. GPU/NCU execution
 remains untested in development.
+
+## Phase 47 — register and shared-memory occupancy pilots
+
+Phase 46's three real 97-frame captures measured approximately
+205–209 ms per register-P kernel. The kernel used 255 registers/thread,
+96 KiB shared memory, one 256-thread CTA/SM, and 12.5% occupancy.
+DRAM throughput was only approximately 15–18% of peak, so the next
+pilot targets resource limits rather than reduced arithmetic precision.
+
+Derive three standalone experimental SM70 libraries from the pinned
+vendor source, without modifying the production library or configuration:
+
+| Pilot | Query/key tile | Shared memory (D128) | Launch bounds |
+| --- | --- | --- | --- |
+| regp128 (accepted control) | 128/128 | 96 KiB | 256, 1 |
+| bm64-separate | 64/128 | 80 KiB | 256, 1 |
+| bm64-alias | 64/128 | 48 KiB | 256, 1 |
+| bm64-alias-lb2 | 64/128 | 48 KiB | 256, 2 |
+
+Preserve each query's FP32 attention arithmetic, FP16 probability
+conversion, 128-key tile and online softmax ordering. The alias pilots
+add barriers before overwriting shared K/V storage. Halving the query
+tile increases CTA count and duplicates some K/V movement; the reduced
+register demand and potential two CTAs/SM must overcome that cost.
+Launch bounds alone do not guarantee increased achieved occupancy.
+
+Reuse all three hash-validated Phase 46 captures; no video regeneration
+or privileged counter access is necessary for this isolated timing.
+Require exact FP16 bit patterns and finite values before and after
+timing. Pre-stage BHSD inputs, use two warmups and seven interleaved,
+rotated CUDA-event samples. Record paired speedups, compiler register,
+stack/spill reports, patches, telemetry and comparison results in a ZIP.
+Only an exact and consistently faster pilot merits further hardware
+counter and three-prompt full-video RGB24 validation. No automatic
+adoption, and no added VRAM floor.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_attention_occupancy.py \
+  --captures reference-results/performance-phase46-long-r18-counters-20270101-015719
+```
+
+The source transformation is CPU-tested against the pinned source.
+CUDA compilation and numerical/speed validation require the server.
