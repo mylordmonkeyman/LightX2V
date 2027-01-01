@@ -1,0 +1,58 @@
+{
+    "infer_steps": 4,
+    "fps": 24,
+    "sample_shift": 3,
+    "sample_guide_scale": 1,
+    "enable_cfg": false,
+    "attn_type": "torch_sdpa",
+    "lingbot_attention_layout": "auto",
+    "moe_backend": "torch_expert_loop",
+    "cpu_offload": true,
+    "lingbot_video_reference_offload": true,
+    "text_encoder_cpu_offload": true,
+    "vae_cpu_offload": true,
+    "vae_dtype": "FP32",
+    "lora_configs": [
+        {
+            "path": "/var/lib/llama/models/LightLingBot-Video/lightlingbot_video_moe30b_4steps_rank128_v2.safetensors",
+            "strength": 0.5
+        }
+    ],
+    "request_defaults": {
+        "size": [
+            288,
+            512
+        ],
+        "num_frames": 17
+    },
+    "lingbot_shared_cfg_staging": false,
+    "lingbot_reference_resident_blocks": 18,
+    "lingbot_reference_async_prefetch": true,
+    "lingbot_reference_threaded_prefetch": true,
+    "lingbot_vae_fp16_conv3d": true,
+    "lingbot_profile_components": true,
+    "lingbot_profile_block_staging": true,
+    "lingbot_reference_packed_staging": true,
+    "lingbot_v100_native_moe_combine": true,
+    "lingbot_trim_cache_before_vae": true,
+    "lingbot_reference_double_host": true,
+    "lingbot_qwen_one_way_text": true,
+    "lingbot_vae_one_way_decode": true,
+    "lingbot_parallel_checkpoint": true,
+    "lingbot_broadcast_modulation": true,
+    "lingbot_compact_modulation": true,
+    "lingbot_owned_checkpoint": true,
+    "lingbot_v100_native_modulation": true,
+    "lingbot_v100_native_rms_modulation": true,
+    "lingbot_v100_native_rms_square": true,
+    "lingbot_v100_native_qk_norm": true,
+    "lingbot_v100_native_qk_rope_mode": 4,
+    "lingbot_v100_native_rms_variance": true,
+    "lingbot_v100_native_rms_full": true,
+    "lingbot_v100_native_moe_activation": true,
+    "lingbot_v100_native_moe_dispatch": true,
+    "lingbot_v100_native_router_groups": true,
+    "lingbot_v100_native_moe_activation_lut": true,
+    "lingbot_v100_native_shared_activation": true,
+    "lingbot_v100_moe_expert_streams": 2
+}

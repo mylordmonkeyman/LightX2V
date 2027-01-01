@@ -2128,3 +2128,47 @@ git merge --ff-only origin/lingbot-v100-performance
   --control reference-results/performance-phase44-long-r18-20261231-235515 \
   --previous reference-results/performance-phase51-long-moe-streams-20270101-041437
 ```
+
+### Phase 52 result — adopt two streams for the validated preset
+
+Archive performance-phase52-long-r18-moe-streams-20270101-042001.zip,
+commit 8f99bc3f6be80edf5dee7ca61ebfadebe169003c. All nine 97-frame
+videos completed and were RGB24 exact. Two streams produced
+1.01205x median paired DiT and 1.0791x FFN throughput, versus
+1.00998x and 1.0967x for four streams. Two streams were faster
+in DiT on all three prompts and peak driver VRAM was 29438 MiB,
+compared with 29216 MiB for the old control and 29682 MiB for four
+streams. Total throughput medians were 1.01095x and 1.01242x,
+respectively, but loading variation dominates that small difference.
+Adopt the two-stream configuration as the new named validated
+preset configs/lingbot_video/lingbot_video_v100_phase52.json,
+copied exactly from the successful archive. Keep the older config
+and generic default behavior for compatibility. No new VRAM floor.
+
+## Phase 53 — use the caller as one of two expert workers
+
+The validated two-stream path allocates two additional CUDA streams
+besides the caller. Test replacing one auxiliary worker with the
+caller itself, intending to reduce allocator/BLAS workspace
+fragmentation and stream handoff overhead. Keep round-robin
+assignment, native ops and GEMMs; the sole auxiliary stream waits
+on the caller before work, and the caller joins it before combine
+and staging-slot release. Do not wait on the caller itself.
+
+Opt-in setting lingbot_v100_moe_parent_stream=true requires
+exactly two expert streams. Test the new preset as a fresh control
+and the parent-worker pilot, three 97-frame videos each, with
+rotated run order. Require all 192 calls and matching decoded
+RGB24, report both timing and deviation even on mismatch. Preserve
+18 residents, same native libraries and 200 W. Verify the original
+Phase 44 reference and Phase 52 accepted configs and videos.
+No change to the validated preset or existing memory supervision.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_moe_parent.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515 \
+  --previous reference-results/performance-phase52-long-r18-moe-streams-20270101-042001
+```

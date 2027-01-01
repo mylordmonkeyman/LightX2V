@@ -4,10 +4,14 @@ import torch
 
 
 class ConcurrentMoEExperts:
-    def __init__(self, count):
+    def __init__(self, count, use_parent=False):
         if count not in (2, 4):
             raise ValueError("Expected two or four expert streams")
-        self.workers = [torch.cuda.Stream() for _ in range(count)]
+        if use_parent and count != 2:
+            raise ValueError("Parent-worker pilot requires two expert streams")
+        self.count = count
+        self.use_parent = use_parent
+        self.workers = [torch.cuda.Stream() for _ in range(count - int(use_parent))]
         self.calls = 0
 
     def __call__(self, moe, permuted, unused, counts, expert_activation):
@@ -17,6 +21,7 @@ class ConcurrentMoEExperts:
         result = torch.empty((permuted.shape[0], moe.output_size), dtype=permuted.dtype, device=permuted.device)
         sizes = counts.cpu().tolist()
         parent = torch.cuda.current_stream(permuted.device)
+        workers = [parent, *self.workers] if self.use_parent else self.workers
         for worker in self.workers:
             worker.wait_stream(parent)
         start = 0
@@ -24,7 +29,7 @@ class ConcurrentMoEExperts:
             for i, count in enumerate(sizes):
                 end = start + count
                 if count:
-                    with torch.cuda.stream(self.workers[i % len(self.workers)]):
+                    with torch.cuda.stream(workers[i % len(workers)]):
                         inp = permuted[start:end]
                         projected = torch.mm(inp, fc1[i].t())
                         g = torch.mm(inp, gate[i].t())

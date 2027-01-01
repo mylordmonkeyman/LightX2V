@@ -19,8 +19,8 @@ PHASE51_COMMIT = "c3b63c72a350cb21622b0f4c085c5dc9660eb4e1"
 CONFIGURATIONS = {sweep.CONTROL: 1, "streams-2": 2, "streams-4": 4}
 
 
-def schedule(prompts):
-    names = list(CONFIGURATIONS)
+def schedule(prompts, configurations=CONFIGURATIONS):
+    names = list(configurations)
     for i, prompt in enumerate(prompts):
         shift = i % len(names)
         for name in names[shift:] + names[:shift]:
@@ -54,13 +54,13 @@ def coverage(log, streams):
     return rows
 
 
-def aggregate(results):
+def aggregate(results, configurations=CONFIGURATIONS, control_name=sweep.CONTROL):
     overview = {}
-    for name in CONFIGURATIONS:
+    for name in configurations:
         pairs = [
-            (group[sweep.CONTROL], group[name])
+            (group[control_name], group[name])
             for group in results.values()
-            if all(key in group and group[key].get("video_completed") and "Run DiT" in group[key].get("timings_s", {}) for key in (sweep.CONTROL, name))
+            if all(key in group and group[key].get("video_completed") and "Run DiT" in group[key].get("timings_s", {}) for key in (control_name, name))
         ]
         entry = {
             "completed_pairs": len(pairs),
@@ -77,17 +77,17 @@ def aggregate(results):
     return overview
 
 
-def save(out, summary):
-    summary["comparison"] = aggregate(summary["results"])
+def save(out, summary, configurations=CONFIGURATIONS, control_name=sweep.CONTROL, title="Phase 52 — concurrent experts"):
+    summary["comparison"] = aggregate(summary["results"], configurations, control_name)
     sweep.write_json(out / "summary.json", summary)
     sections = [
         '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Concurrent MoE comparison</title>',
         "<style>body{font:16px system-ui;background:#14171b;color:#eee;margin:20px}a{color:#8fc5ff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}article{padding:12px;border-radius:8px;background:#22272d}video{width:100%;display:block}small{display:block}</style>",
-        '<h1>Phase 52 — concurrent experts</h1><p><a href="summary.json">Benchmark metrics</a></p>',
+        f'<h1>{html.escape(title)}</h1><p><a href="summary.json">Benchmark metrics</a></p>',
     ]
     for prompt, group in summary["results"].items():
         sections.append(f"<h2>{html.escape(prompt.title())}</h2><div class=grid>")
-        for name in CONFIGURATIONS:
+        for name in configurations:
             if name not in group:
                 continue
             r = group[name]

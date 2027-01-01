@@ -137,12 +137,15 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             self.native_moe_dispatch = NativeMoEDispatch()
         self.concurrent_moe_experts = None
         expert_streams = config.get("lingbot_v100_moe_expert_streams", 1)
+        use_parent = config.get("lingbot_v100_moe_parent_stream", False)
+        if use_parent and expert_streams != 2:
+            raise ValueError("Parent-stream expert execution requires two streams")
         if expert_streams != 1:
             if expert_streams not in (2, 4) or self.native_moe_dispatch is None or not self.native_moe_activation_lut or config.get("moe_backend") != "torch_expert_loop":
                 raise ValueError("Concurrent experts require native SM70 dispatch/LUT and the split expert loop")
             from lightx2v.models.networks.lingbot_video.infer.v100_moe_streams import ConcurrentMoEExperts
 
-            self.concurrent_moe_experts = ConcurrentMoEExperts(expert_streams)
+            self.concurrent_moe_experts = ConcurrentMoEExperts(expert_streams, use_parent=use_parent)
         self.native_router_groups = None
         if config.get("lingbot_v100_native_router_groups", False):
             if self.native_moe_dispatch is None or self.n_group != 4 or self.topk_group != 2 or self.score_func != "sigmoid":
@@ -691,7 +694,9 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             if self.native_moe_combine is not None:
                 logger.info("LingBot native SM70 weighted combine cumulative calls: {}", self.native_moe_combine_calls)
             if self.concurrent_moe_experts is not None:
-                logger.info("LingBot concurrent experts: streams={}, cumulative calls={}", len(self.concurrent_moe_experts.workers), self.concurrent_moe_experts.calls)
+                logger.info("LingBot concurrent experts: streams={}, cumulative calls={}", self.concurrent_moe_experts.count, self.concurrent_moe_experts.calls)
+                if self.concurrent_moe_experts.use_parent:
+                    logger.info("LingBot concurrent experts parent stream cumulative calls: {}", self.concurrent_moe_experts.calls)
             if self.native_moe_activation is not None:
                 routed_calls = self.native_moe_activation.calls - self.native_shared_activation_calls
                 logger.info("LingBot native SM70 expert activation cumulative calls: {}", routed_calls)
