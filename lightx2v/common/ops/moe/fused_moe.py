@@ -921,6 +921,7 @@ class _TorchFusedMoE(FusedMoETemplate):
         expert_activation=None,
         route_dispatch=None,
         profile_boundary=None,
+        expert_runner=None,
     ) -> torch.Tensor:
         if token_selected_experts.dtype not in {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}:
             raise TypeError(f"token_selected_experts must have an integer dtype, got {token_selected_experts.dtype}")
@@ -953,7 +954,10 @@ class _TorchFusedMoE(FusedMoETemplate):
         if profile_boundary is not None:
             profile_boundary("expert_compute")
         expert_args = () if expert_activation is None else (expert_activation,)
-        permuted_output = workload_stats.capture_compute(self._run_experts, permuted_input, permuted_experts, counts, *expert_args)
+        if expert_runner is None:
+            permuted_output = workload_stats.capture_compute(self._run_experts, permuted_input, permuted_experts, counts, *expert_args)
+        else:
+            permuted_output = workload_stats.capture_compute(expert_runner, self, permuted_input, permuted_experts, counts, *expert_args)
         if profile_boundary is not None:
             profile_boundary("expert_combine")
         if route_combine is not None:

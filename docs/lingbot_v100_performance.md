@@ -2090,3 +2090,41 @@ git merge --ff-only origin/lingbot-v100-performance
 
 The original hidden Phase 50 raw capture directory must remain
 present. Phase 51 archives only results/logs, not the raw operands.
+
+### Phase 51 result — both concurrent pilots advance
+
+Archive performance-phase51-long-moe-streams-20270101-041437.zip.
+Two streams achieved 1.2085x median paired routed-MoE throughput
+(62.86/62.19/62.02 ms baseline, 52.28/51.46/51.26 ms candidate).
+Four streams achieved 1.1948x. Both matched every captured FP16
+value in all nine timed iterations per prompt. Shared-process
+replay peak allocated memory was about 3.2 MiB lower for both;
+this is not an integrated VRAM/reserved-memory result.
+
+## Phase 52 — full long-video concurrent expert integration
+
+Add an opt-in LingBot setting lingbot_v100_moe_expert_streams
+(2 or 4; default 1). Use the same round-robin worker implementation
+as the replay, original separate GEMMs, native dispatch/LUT/combine,
+and explicit parent-to-worker and worker-to-parent waits. The join
+precedes combine and completion of each block, protecting both
+resident and reusable staged weight storage. No change to defaults,
+native library binaries, resident count, or free-memory limits.
+
+Compare both successful candidates with a fresh production control
+on each 97-frame prompt at 18 resident blocks, 200 W and the same
+Phase 44 validated configuration. Rotate order across prompts;
+verify cumulative concurrent-expert call counts on all 192 blocks.
+Archive all completed videos including any nonexact candidates,
+decoded RGB24 deviations, component and end-to-end timings,
+telemetry and a browser comparison page. No adoption until the
+integrated measurements are available.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_moe_streams_video.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515 \
+  --previous reference-results/performance-phase51-long-moe-streams-20270101-041437
+```
