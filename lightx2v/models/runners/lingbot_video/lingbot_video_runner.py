@@ -303,6 +303,16 @@ class LingBotVideoRunner(DefaultRunner):
         self.model.scheduler.prepare(self.input_info)
         self._apply_condition_latent()
         try:
+            if self.config.get("lingbot_reference_auto_residency", False):
+                scheduler = self.model.scheduler
+                device = scheduler.config.get("scheduler_coefficient_device", scheduler.latents.device)
+                if scheduler.distilled_sigma_values is None and torch.device(device).type == "cuda":
+                    # Initialize the same FP32 solver used by UniPC before the
+                    # DiT preflight measures free memory and allocates residents.
+                    order = scheduler.solver_order
+                    torch.linalg.solve(torch.eye(order, device=device, dtype=torch.float32), torch.ones(order, device=device, dtype=torch.float32))
+                    torch.cuda.synchronize(device)
+                    logger.info("LingBot automatic residency scheduler solver warmed")
             return self.run(total_steps)
         finally:
             self.model.transformer_infer.release_reference_residents()
@@ -317,6 +327,21 @@ class LingBotVideoRunner(DefaultRunner):
             with ProfilingContext4DebugL1("infer_main"):
                 self.model.infer(self.inputs)
             with ProfilingContext4DebugL1("step_post"):
+                if self.config.get("lingbot_reference_auto_residency", False):
+                    # Return unused DiT allocator segments to the driver before
+                    # scheduler work; live resident weights remain allocated.
+                    device = self.model.scheduler.latents.device
+                    before = torch.cuda.memory_reserved(device)
+                    free_before, _ = torch.cuda.mem_get_info(device)
+                    torch.cuda.empty_cache()
+                    free_after, _ = torch.cuda.mem_get_info(device)
+                    logger.info(
+                        "LingBot automatic residency scheduler cache trim: reserved_bytes={} -> {}, free_bytes={} -> {}",
+                        before,
+                        torch.cuda.memory_reserved(device),
+                        free_before,
+                        free_after,
+                    )
                 self.model.scheduler.step_post()
                 self._apply_condition_latent()
             if self.progress_callback:

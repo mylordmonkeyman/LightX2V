@@ -1,7 +1,16 @@
-"""Phase 62: FP16 automatic residency at 97 and 193 frames, paired fixed controls."""
+"""Phase 62: FP16 automatic residency at 97 and 193 frames, paired fixed controls.
+
+Revised scheduler initialization/cache trimming is tested on every auto run.
+--resume reuses verified fixed controls only. Failed memory/solver-handle
+attempts get at most two fresh-process retries at a lower cap; their logs
+are archived separately and their time is not included in successful timings.
+"""
 
 import argparse
+import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +24,7 @@ import benchmark_v100_residency as bench
 import benchmark_v100_vae_history_video as history
 import benchmark_v100_vae_padding_video as padding
 
+PHASE62_ORIGINAL_COMMIT = "3a8651f7082bbf2f729c798594bb5ae5d4cfcb97"
 PHASE58_COMMIT = "0a411d5cdb1e043047c62bd3b91e5074db800ebb"
 CONTROL = "fixed"
 CANDIDATE = "auto"
@@ -37,6 +47,54 @@ def verify_plan(result, cap, fixed_count):
     return {"selected": plan["count"], "fixed_control": fixed_count}
 
 
+def retry_cap(log, cap):
+    """Retry only explicit memory/solver-handle failures after a valid plan."""
+    if not re.search(r"torch\.(?:cuda\.)?OutOfMemoryError:|CUDA out of memory|CUSOLVER_STATUS_(?:INTERNAL_ERROR|ALLOC_FAILED).*cusolverDnCreate", log):
+        return None
+    plans = re.findall(r"LingBot automatic residency plan: (.+)", log)
+    if len(plans) != 1:
+        return None
+    plan = json.loads(plans[0])
+    if plan["cap"] != cap or not 0 < plan["count"] <= cap:
+        return None
+    return max(0, plan["count"] - 2)
+
+
+def run_auto(work, config, request, gpu, ref, frames):
+    retries = []
+    for attempt in range(1, 4):
+        result = sweep.run_one(work, config, request, CANDIDATE, gpu, ref, expected_frames=frames)
+        cap = config["lingbot_reference_resident_blocks"]
+        lower = None
+        if not result["accepted"] and result.get("error") == "Inference exited 1" and attempt < 3:
+            lower = retry_cap((work / "combined.log").read_text(), cap)
+        if lower is None:
+            result["attempted_cap"] = cap
+            result["retries"] = retries
+            return result
+        failed = work.with_name(f"auto-attempt{attempt}-failed")
+        work.rename(failed)
+        retries.append({"directory": failed.name, "cap": cap, "next_cap": lower, "error": result["error"]})
+        print(f"  Memory/solver failure; retry same request in a fresh process with cap R{lower}", flush=True)
+        config = dict(config, lingbot_reference_resident_blocks=lower)
+
+
+def reuse_fixed(source, work, previous, key, config, request, frames):
+    record = previous["results"].get(key, {}).get(CONTROL)
+    if not record or not record["accepted"] or not record.get("video_completed"):
+        return None
+    old = source / key / CONTROL
+    if (
+        profile.read_json(old / "summary.json") != record
+        or profile.read_json(old / "config.json") != config
+        or profile.request_digest(profile.read_json(old / "request.json")) != profile.request_digest(request)
+        or bench.inspect_video(old / "candidate.mp4", frames) != record["decoded_sha256"]
+    ):
+        raise RuntimeError(f"{key}: previous fixed control failed provenance validation")
+    shutil.copytree(old, work)
+    return dict(record, reused_from=str(old.resolve()))
+
+
 def save(out, summary):
     summary["comparison_by_frames"] = {
         str(frames): video.aggregate({key: group for key, group in summary["results"].items() if key.endswith(f"-{frames}")}, CONFIGURATIONS, CONTROL) for frames in LENGTHS
@@ -47,6 +105,7 @@ def save(out, summary):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--control", type=Path, required=True)
+    p.add_argument("--resume", type=Path, help="Reuse authenticated, completed fixed runs from the original Phase 62 sweep")
     args = p.parse_args()
     signal.signal(signal.SIGTERM, bench.interrupted)
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(bench.ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
@@ -97,6 +156,20 @@ def main():
         "configurations": CONFIGURATIONS,
         "results": results,
     }
+    previous = None
+    if args.resume:
+        previous = profile.read_json(args.resume / "summary.json")
+        if (
+            previous["commit"] != PHASE62_ORIGINAL_COMMIT
+            or previous["source_control"] != summary["source_control"]
+            or previous["gpu"]["uuid"] != gpu["uuid"]
+            or previous["libraries"] != hashes
+            or previous["cpu_affinity"] != affinity
+            or previous["lengths"] != list(LENGTHS)
+            or previous["configurations"] != list(CONFIGURATIONS)
+        ):
+            raise RuntimeError("Resume source is not the matching original Phase 62 sweep")
+        summary["resume_source"] = str(args.resume.resolve())
     try:
         i = 0
         for frames, fixed_count in LENGTHS.items():
@@ -110,7 +183,14 @@ def main():
                     ref = anchors[prompt] if frames == 97 else group.get(CONTROL)
                     work = out / key / name
                     print(f"[{i}/{len(LENGTHS) * len(requests) * 2}] {key}: {name}", flush=True)
-                    r = sweep.run_one(work, config, request, name, gpu, ref, expected_frames=frames)
+                    if name == CONTROL:
+                        r = reuse_fixed(args.resume, work, previous, key, config, request, frames) if previous else None
+                        if r is None:
+                            r = sweep.run_one(work, config, request, name, gpu, ref, expected_frames=frames)
+                        else:
+                            print("  Reused verified fixed control", flush=True)
+                    else:
+                        r = run_auto(work, config, request, gpu, ref, frames)
                     group[name] = r
                     r["video_completed"] = (work / "candidate.mp4").is_file() and "decoded_sha256" in r
                     if r["video_completed"]:
@@ -120,9 +200,11 @@ def main():
                             r["padding_coverage"] = padding.padding_coverage(log, True)
                             r["history_coverage"] = history.history_coverage(log, True)
                             if name == CANDIDATE:
-                                r["auto_validation"] = verify_plan(r, 18, fixed_count)
-                                r["matches_fresh_fixed"] = r["decoded_sha256"] == group[CONTROL]["decoded_sha256"]
-                                if not r["matches_fresh_fixed"]:
+                                if log.count("LingBot automatic residency scheduler solver warmed") != 1 or log.count("LingBot automatic residency scheduler cache trim:") != 4:
+                                    raise RuntimeError("Missing scheduler memory-management coverage")
+                                r["auto_validation"] = verify_plan(r, r["attempted_cap"], fixed_count)
+                                r["matches_fixed_control"] = r["decoded_sha256"] == group[CONTROL]["decoded_sha256"]
+                                if not r["matches_fixed_control"]:
                                     raise RuntimeError("Automatic residency changed decoded video")
                         except RuntimeError as error:
                             r["accepted"] = False
