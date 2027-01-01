@@ -1968,3 +1968,40 @@ git merge --ff-only origin/lingbot-v100-performance
   --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719 \
   --control reference-results/performance-phase44-long-r18-20261231-235515
 ```
+
+## Phase 49 — 128-query tiles with 512-thread CTAs
+
+Phase 48 direct staging was spill-free (127 registers) but measured
+294.65/292.71/293.85 ms against production 210.58/207.26/206.38 ms.
+All three captures were repeatable and finite, with the same small
+one-ULP discrepancies as the Phase 47 pilots. The 0.707x median
+paired throughput rules out that implementation on performance.
+
+Preserve the accepted 128-query by 128-key geometry and separate
+Q/K/V shared buffers (96 KiB for D128), but distribute 128 query
+rows among 16 warps of eight rows rather than eight warps of
+sixteen rows. This preserves K/V reuse per CTA and doubles potential
+active warps with one CTA/SM. 512 threads in Volta's 65536-register
+SM limit imply at most 128 registers/thread; compiler spilling
+and reduced per-warp reuse may still outweigh the occupancy gain.
+
+Compile two independent pilots: keep the regular K/V prefetch
+arrays (now four uint4 values per thread for D128, rather than
+eight), or directly stage K/V with separate buffers and no extra
+alias barriers. Retain the original 128-key online softmax.
+Both variants are isolated; retain compiler reports and patches.
+Require finite outputs for timing, report exactness separately,
+and render matched full 97-frame videos only for repeatable
+candidates faster on all three captures (or explicitly force).
+No production changes or additional memory thresholds.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_attention_review.py \
+  --phase49-wide \
+  --previous reference-results/performance-phase48-direct-review-20270101-030107 \
+  --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719 \
+  --control reference-results/performance-phase44-long-r18-20261231-235515
+```

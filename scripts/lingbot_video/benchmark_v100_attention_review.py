@@ -17,6 +17,7 @@ from pathlib import Path
 import benchmark_v100_attention_counters as counters
 import benchmark_v100_attention_diagnostics as diagnostics
 import benchmark_v100_attention_occupancy as pilot
+import benchmark_v100_attention_wide as wide
 import benchmark_v100_long_profile as profile
 import benchmark_v100_long_sweep as sweep
 import benchmark_v100_residency as bench
@@ -35,7 +36,7 @@ def replay(capture, tokens, libraries):
     import torch
 
     names = tuple(libraries)
-    if names not in (NAMES, DIRECT_NAMES):
+    if names not in (NAMES, DIRECT_NAMES) and not (len(names) >= 2 and names[0] == pilot.BASELINE and set(names) <= set(wide.NAMES)):
         raise RuntimeError("Unexpected review library list or order")
     with torch.inference_mode():
         if torch.cuda.get_device_capability() != (7, 0):
@@ -192,14 +193,15 @@ def verify_direct(previous_dir, previous, hashes):
     return selected, expected
 
 
-def direct_video_gate(replays):
-    """Advance a finite, repeatable direct kernel only if all three are faster."""
+def candidate_video_gate(replays, name):
+    """Advance a finite, repeatable candidate only if all three are faster."""
     if set(replays) != set(profile.ANCHORS):
         return False
-    return all(
-        r["variants"][diagnostics.DIRECT].get("timing_valid") and r["variants"][diagnostics.DIRECT].get("repeat_bit_exact") and r["variants"][diagnostics.DIRECT].get("speedup", 0) > 1.0
-        for r in replays.values()
-    )
+    return all(r["variants"][name].get("timing_valid") and r["variants"][name].get("repeat_bit_exact") and r["variants"][name].get("speedup", 0) > 1.0 for r in replays.values())
+
+
+def direct_video_gate(replays):
+    return candidate_video_gate(replays, diagnostics.DIRECT)
 
 
 def comparable(result):
@@ -266,7 +268,9 @@ def save(out, summary):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--previous", type=Path)
-    p.add_argument("--phase48-direct", action="store_true", help="Review only production and the Phase 48 direct-staging binary")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--phase48-direct", action="store_true", help="Review only production and the Phase 48 direct-staging binary")
+    mode.add_argument("--phase49-wide", action="store_true", help="Build and review 128-query, 512-thread pilots")
     p.add_argument("--force-videos", action="store_true", help="Render finite candidates even if the Phase 48 direct kernel is slower")
     p.add_argument("--capture-source", type=Path)
     p.add_argument("--control", type=Path)
@@ -282,8 +286,8 @@ def main():
     signal.signal(signal.SIGTERM, bench.interrupted)
     prior = profile.read_json(args.previous / "summary.json")
     phase44 = profile.read_json(args.control / "summary.json")
-    if args.force_videos and not args.phase48_direct:
-        p.error("--force-videos only applies to --phase48-direct")
+    if args.force_videos and not (args.phase48_direct or args.phase49_wide):
+        p.error("--force-videos requires a gated review")
     if not prior["complete"] or prior["frames"] != sweep.FRAMES:
         raise RuntimeError("Completed original benchmark required")
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(bench.ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
@@ -293,17 +297,26 @@ def main():
     gpu = sweep.checked_gpu(prior["gpu"]["uuid"])
     if sorted(os.sched_getaffinity(0)) != phase44["cpu_affinity"]:
         raise RuntimeError("CPU affinity changed since Phase 44")
-    hashes = profile.validate_libraries(prior["libraries"])
+    hashes = profile.validate_libraries(prior["native_libraries"] if args.phase49_wide else prior["libraries"])
     if hashes != profile.validate_libraries(phase44["libraries"]):
         raise RuntimeError("Phase 44/47 library provenance mismatch")
     captures = counters.reuse_entries(args.capture_source, profile.ANCHORS)
     if captures != prior["captures"]:
         raise RuntimeError("Phase 47 capture provenance mismatch")
-    names = DIRECT_NAMES if args.phase48_direct else NAMES
-    verify = verify_direct if args.phase48_direct else verify_libraries
-    paths, library_hashes = verify(args.previous, prior, hashes)
+    names = wide.NAMES if args.phase49_wide else DIRECT_NAMES if args.phase48_direct else NAMES
+    if args.phase49_wide:
+        if prior.get("review") != "phase48-direct-review":
+            raise RuntimeError("Phase 49 requires the completed Phase 48 performance review")
+        baseline_path = pilot.VENDOR / "build/libonecat_dense.so"
+        paths = {pilot.BASELINE: str(baseline_path)}
+        library_hashes = {pilot.BASELINE: hashes["onecat_library_sha256"]}
+        if counters.sha256_file(baseline_path) != library_hashes[pilot.BASELINE]:
+            raise RuntimeError("Phase 49 control library identity mismatch")
+    else:
+        verify = verify_direct if args.phase48_direct else verify_libraries
+        paths, library_hashes = verify(args.previous, prior, hashes)
     references = {prompt: profile.validate_reference(args.control, phase44, prompt) for prompt in profile.ANCHORS}
-    tag = "phase48-direct-review" if args.phase48_direct else "phase47-redo-long-videos"
+    tag = "phase49-wide-review" if args.phase49_wide else "phase48-direct-review" if args.phase48_direct else "phase47-redo-long-videos"
     out = bench.ROOT / "reference-results" / f"performance-{tag}-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
     summary = {
@@ -321,10 +334,24 @@ def main():
         "videos": {prompt: {} for prompt in references},
         "complete": False,
     }
-    summary["phase48_commit" if args.phase48_direct else "phase47_commit"] = prior["commit"]
+    summary["phase48_commit" if args.phase48_direct or args.phase49_wide else "phase47_commit"] = prior["commit"]
     sweep.write_json(out / "libraries.json", paths)
     save(out, summary)
     try:
+        if args.phase49_wide:
+            print("Building Phase 49 512-thread pilots", flush=True)
+            builds = wide.build(out)
+            summary["builds"] = builds
+            for name, record in builds.items():
+                if record["built"]:
+                    paths[name] = record["path"]
+                    library_hashes[name] = record["sha256"]
+            names = tuple(paths)
+            summary["configurations"] = names
+            sweep.write_json(out / "libraries.json", paths)
+            save(out, summary)
+            if len(names) == 1:
+                raise RuntimeError("No wide candidate compiled")
         for prompt, capture in captures.items():
             work = out / "replay" / prompt
             work.mkdir(parents=True)
@@ -340,6 +367,17 @@ def main():
                 raise RuntimeError("Replay provenance mismatch")
             summary["replays"][prompt] = result
             save(out, summary)
+        video_names = names
+        if args.phase49_wide:
+            winners = [name for name in names[1:] if candidate_video_gate(summary["replays"], name)]
+            video_names = names if args.force_videos else (pilot.BASELINE, *winners)
+            summary["video_decision"] = "Candidates faster on all three prompts: " + (", ".join(winners) or "none")
+            if args.force_videos:
+                summary["video_decision"] += ". Video generation explicitly requested."
+            save(out, summary)
+            if len(video_names) == 1:
+                summary["complete"] = True
+                return
         if args.phase48_direct:
             advance = direct_video_gate(summary["replays"])
             summary["video_decision"] = (
@@ -355,7 +393,7 @@ def main():
                 return
         for i, (prompt, (config, request, historical)) in enumerate(references.items()):
             # Fresh matched control first; rotate candidates between prompts.
-            variants = [pilot.BASELINE, *timing_order(list(names[1:]), i)]
+            variants = [pilot.BASELINE, *timing_order(list(video_names[1:]), i)]
             for name in variants:
                 print(f"{tag} video: {prompt}/{name}", flush=True)
                 result_path = out / prompt / name
