@@ -1,6 +1,7 @@
 import gc
 import json
 import os
+from contextlib import nullcontext
 from time import perf_counter
 
 import numpy as np
@@ -368,6 +369,9 @@ class LingBotVideoWanVAE:
         self.dtype = GET_DTYPE() if requested_dtype is None else DTYPE_MAP[requested_dtype]
         self.channels_last = config.get("vae_channels_last", True)
         self.one_way_decode = config.get("lingbot_vae_one_way_decode", False)
+        self.profile_decode = config.get("lingbot_vae_profile_decode", False)
+        if self.profile_decode and not self.one_way_decode:
+            raise ValueError("VAE decode profiling requires the native one-way decoder")
         if self.one_way_decode and (
             not self.cpu_offload
             or not config.get("lingbot_vae_fp16_conv3d", False)
@@ -467,10 +471,18 @@ class LingBotVideoWanVAE:
         upload_s = perf_counter() - start
         uploaded_bytes = sum(t.numel() * t.element_size() for t in state.values())
         start = perf_counter()
+        profile = nullcontext()
+        if self.profile_decode:
+            from lightx2v.models.video_encoders.hf.lingbot_video.vae_profile import VaeDecodeProfile
+
+            profile = VaeDecodeProfile(self.model, z)
         try:
-            decoded = torch.func.functional_call(self.model, state, (z,), strict=False)
-            torch.cuda.synchronize(z.device)
-            decode_s = perf_counter() - start
+            with profile:
+                decoded = torch.func.functional_call(self.model, state, (z,), strict=False)
+                torch.cuda.synchronize(z.device)
+                decode_s = perf_counter() - start
+            if self.profile_decode:
+                logger.info("LingBot VAE module profile: {}", json.dumps(profile.report(), allow_nan=False))
         finally:
             start = perf_counter()
             state.clear()
@@ -485,6 +497,8 @@ class LingBotVideoWanVAE:
     def decode(self, latents, input_info=None):
         save_tensor = input_info.task == "t2i" and bool(input_info.save_result_path) and not input_info.return_result_tensor
         one_way = self.one_way_decode and input_info.task == "t2v"
+        if self.profile_decode and not one_way:
+            raise ValueError("VAE decode profiling requires a T2V request")
         if self.cpu_offload and not one_way:
             self.model.to(AI_DEVICE)
         device = torch.device(AI_DEVICE) if one_way else next(self.model.parameters()).device

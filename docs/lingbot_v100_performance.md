@@ -2172,3 +2172,47 @@ git merge --ff-only origin/lingbot-v100-performance
   --control reference-results/performance-phase44-long-r18-20261231-235515 \
   --previous reference-results/performance-phase52-long-r18-moe-streams-20270101-042001
 ```
+
+### Phase 53 result — retain Phase 52 preset
+
+Archive performance-phase53-long-r18-moe-parent-20270101-044240.zip,
+commit 386ba339b334e56e0183389af87346a96baee3b0.
+All six 97-frame videos were exact. The parent worker achieved
+0.9953x median paired DiT, 1.0020x FFN and 1.0041x total throughput,
+with peak driver VRAM 29316 vs 29438 MiB. Per-prompt savings
+82–122 MiB, but slower DiT on two of three prompts. Keep the
+existing two-worker Phase 52 preset; leave parent-worker opt-in
+for small VRAM savings. Further scheduling variants have diminishing
+return; investigate the ~13-second VAE decode.
+
+## Phase 54 — detailed long-video VAE module profiling
+
+Use the accepted Phase 52 preset and all three actual 97-frame
+prompts at 18 residents and 200 W. Capture real final DiT latents
+before VAE (existing capture hook; small tensor files included in
+ZIP with SHA256). Profile the real one-way mixed-convolution
+decoder using temporary CUDA-event forward hooks: post-quant,
+whole model, decoder per temporal chunk, major decoder stages,
+Conv3d/Conv2d and other leaf modules. Collect actual input/output
+shape and weight/input dtype per module and shape. No synthetic
+operands or change to math. Require 25 latent/decoder chunks,
+97 decoded frames, all 192 expert-stream calls and exact decoded
+video hashes. Synchronize only at the existing decode boundary
+and remove all hooks. Profile intervals are inclusive and nested,
+so do not sum overlapping categories; outer minus decoder and
+post-quant includes output assembly, unpatchify, cache and host
+gaps rather than exclusive kernel counters. Profiling overhead
+and tensor capture mean timings are diagnostic, not speed claims.
+
+Use raw captures in a future isolated VAE replay to compare a
+specific optimization against the unchanged mixed decoder.
+No production default changes or additional VRAM stops.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_long_vae_profile.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515 \
+  --previous reference-results/performance-phase52-long-r18-moe-streams-20270101-042001
+```
