@@ -2216,3 +2216,35 @@ git merge --ff-only origin/lingbot-v100-performance
   --control reference-results/performance-phase44-long-r18-20261231-235515 \
   --previous reference-results/performance-phase52-long-r18-moe-streams-20270101-042001
 ```
+
+### Phase 55: actual-latent VAE padding/layout replay
+
+Phase 54 measured roughly 13.03 s VAE wall time at 97 frames;
+the decoder itself took 11.89 s, with 7.11 s in decoder Conv3d
+inclusive intervals. The final two upsampling blocks took 8.85 s
+combined. Output assembly outside the decoder/post-quant intervals
+was only ~16 ms and is not the priority.
+
+Test two decoder-only candidates, independently of the DiT:
+explicit channels-last-3d layout after the existing causal padding,
+and the same channels-last layout with spatial padding delegated to
+Conv3d (temporal history and left padding remain explicit).
+Keep the existing FP16 convolution weights/input casts, FP32 outputs,
+FP32 non-convolution layers, CPU one-way upload, and actual captured
+latents for all three 97-frame prompts. Each variant runs in a fresh
+process per prompt, recording one cold and two repeated decodes;
+video encoding and comparisons are outside the timed interval.
+Compare against the fresh control and original Phase 54 RGB24 hashes;
+report raw frame exactness, MAE/max error in 8-bit units, PSNR, changed
+fraction, repeatability, peak CUDA and driver memory, and all nine MP4s.
+Non-exact results are retained for review rather than aborting.
+No production defaults are changed. A promising replay requires
+end-to-end confirmation before adoption.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_vae_padding.py \
+  --previous reference-results/performance-phase54-long-vae-profile-20270101-051759
+```
