@@ -1,4 +1,4 @@
-"""Phase 47 redo: time finite attention pilots and compare all long videos."""
+"""Review finite attention pilots and compare matched long videos."""
 
 import argparse
 import ctypes
@@ -22,6 +22,7 @@ import benchmark_v100_long_sweep as sweep
 import benchmark_v100_residency as bench
 
 NAMES = (pilot.BASELINE, *pilot.VARIANTS)
+DIRECT_NAMES = (pilot.BASELINE, diagnostics.DIRECT)
 ENTRY = "scripts.lingbot_video.phase47_video_entry"
 
 
@@ -33,6 +34,9 @@ def timing_order(names, index):
 def replay(capture, tokens, libraries):
     import torch
 
+    names = tuple(libraries)
+    if names not in (NAMES, DIRECT_NAMES):
+        raise RuntimeError("Unexpected review library list or order")
     with torch.inference_mode():
         if torch.cuda.get_device_capability() != (7, 0):
             raise RuntimeError("Replay requires SM70")
@@ -45,7 +49,7 @@ def replay(capture, tokens, libraries):
         output = torch.empty_like(reference)
         stream = torch.cuda.current_stream().cuda_stream
         funcs, records = {}, {}
-        for name in NAMES:
+        for name in names:
             lib = ctypes.CDLL(libraries[name])
             fn = lib.lingbot_onecat_forward
             fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
@@ -57,7 +61,7 @@ def replay(capture, tokens, libraries):
             if rc:
                 raise RuntimeError(f"{name} CUDA launch failure: {rc}")
 
-        for name in NAMES:
+        for name in names:
             output.fill_(float("nan"))
             invoke(name)
             torch.cuda.synchronize()
@@ -76,7 +80,7 @@ def replay(capture, tokens, libraries):
         if not (control["exact"] and control["repeat_bit_exact"]):
             raise RuntimeError("Production capture control not exact")
         # Finite, non-bit-exact candidates are intentionally eligible.
-        valid = [name for name in NAMES if records[name]["nonfinite"] == records[name]["repeat_nonfinite"] == 0]
+        valid = [name for name in names if records[name]["nonfinite"] == records[name]["repeat_nonfinite"] == 0]
         for name in valid:
             for _ in range(2):
                 invoke(name)
@@ -172,7 +176,30 @@ def verify_libraries(previous_dir, previous, hashes):
     for name, path in paths.items():
         if counters.sha256_file(Path(path)) != expected[name]:
             raise RuntimeError(f"Phase 47 library identity mismatch: {name}")
-    return paths, expected
+    return {name: paths[name] for name in NAMES}, expected
+
+
+def verify_direct(previous_dir, previous, hashes):
+    paths = profile.read_json(previous_dir / "libraries.json")
+    record = previous["builds"][diagnostics.DIRECT]
+    if not record["built"] or paths[diagnostics.DIRECT] != record["path"]:
+        raise RuntimeError("Phase 48 direct library identity mismatch")
+    expected = {pilot.BASELINE: hashes["onecat_library_sha256"], diagnostics.DIRECT: record["sha256"]}
+    selected = {name: paths[name] for name in DIRECT_NAMES}
+    for name, path in selected.items():
+        if counters.sha256_file(Path(path)) != expected[name]:
+            raise RuntimeError(f"Phase 48 library identity mismatch: {name}")
+    return selected, expected
+
+
+def direct_video_gate(replays):
+    """Advance a finite, repeatable direct kernel only if all three are faster."""
+    if set(replays) != set(profile.ANCHORS):
+        return False
+    return all(
+        r["variants"][diagnostics.DIRECT].get("timing_valid") and r["variants"][diagnostics.DIRECT].get("repeat_bit_exact") and r["variants"][diagnostics.DIRECT].get("speedup", 0) > 1.0
+        for r in replays.values()
+    )
 
 
 def comparable(result):
@@ -181,7 +208,7 @@ def comparable(result):
 
 def aggregate(summary):
     overview = {}
-    for name in NAMES:
+    for name in summary.get("configurations", NAMES):
         pairs = [(p[pilot.BASELINE], p[name]) for p in summary["videos"].values() if pilot.BASELINE in p and name in p and comparable(p[pilot.BASELINE]) and comparable(p[name])]
         entry = {"completed_videos": len(pairs), "exact_videos": sum(b.get("matches_control", False) for _, b in pairs)}
         if pairs:
@@ -198,11 +225,17 @@ def aggregate(summary):
 
 def write_index(out, summary):
     sections = [
-        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Phase 47 video review</title><style>body{font:16px system-ui;background:#14171b;color:#eee;margin:20px}a{color:#8fc5ff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px}article{background:#22272d;padding:12px;border-radius:8px}video{width:100%;display:block}h3{margin-top:0}small{display:block;margin-top:8px}</style><h1>Phase 47 — 97-frame video comparison</h1><p><a href="summary.json">Full benchmark metrics (JSON)</a></p>'
+        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Attention kernel video review</title><style>body{font:16px system-ui;background:#14171b;color:#eee;margin:20px}a{color:#8fc5ff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px}article{background:#22272d;padding:12px;border-radius:8px}video{width:100%;display:block}h3{margin-top:0}small{display:block;margin-top:8px}</style><h1>Attention kernel — 97-frame video comparison</h1><p><a href="summary.json">Full benchmark metrics (JSON)</a></p>'
     ]
+    if "video_decision" in summary:
+        sections.append(f"<p>{html.escape(summary['video_decision'])}</p>")
+    for prompt, replay_record in summary["replays"].items():
+        sections.append(
+            f"<p>{html.escape(prompt)}: " + " · ".join(f"{html.escape(name)} {record['median_ms']:.2f} ms" for name, record in replay_record["variants"].items() if record.get("timing_valid")) + "</p>"
+        )
     for prompt, results in summary["videos"].items():
         sections.append(f"<h2>{html.escape(prompt.title())}</h2><div class=grid>")
-        for name in NAMES:
+        for name in summary.get("configurations", NAMES):
             result = results.get(name)
             if result is None:
                 continue
@@ -233,6 +266,8 @@ def save(out, summary):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--previous", type=Path)
+    p.add_argument("--phase48-direct", action="store_true", help="Review only production and the Phase 48 direct-staging binary")
+    p.add_argument("--force-videos", action="store_true", help="Render finite candidates even if the Phase 48 direct kernel is slower")
     p.add_argument("--capture-source", type=Path)
     p.add_argument("--control", type=Path)
     p.add_argument("--replay", type=Path, help=argparse.SUPPRESS)
@@ -247,8 +282,10 @@ def main():
     signal.signal(signal.SIGTERM, bench.interrupted)
     prior = profile.read_json(args.previous / "summary.json")
     phase44 = profile.read_json(args.control / "summary.json")
+    if args.force_videos and not args.phase48_direct:
+        p.error("--force-videos only applies to --phase48-direct")
     if not prior["complete"] or prior["frames"] != sweep.FRAMES:
-        raise RuntimeError("Completed original Phase 47 required")
+        raise RuntimeError("Completed original benchmark required")
     os.environ.update(CUDA_VISIBLE_DEVICES="0", DTYPE="FP16", SENSITIVE_LAYER_DTYPE="FP32", LORA_DTYPE="FP32", PYTHONPATH=str(bench.ROOT), CUDA_HOME="/usr/local/cuda-12.9", PROFILING_DEBUG_LEVEL="2")
     os.environ.pop("LINGBOT_EXTERNAL_ATTENTION_ADAPTER", None)
     if any(key in os.environ for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")):
@@ -262,9 +299,12 @@ def main():
     captures = counters.reuse_entries(args.capture_source, profile.ANCHORS)
     if captures != prior["captures"]:
         raise RuntimeError("Phase 47 capture provenance mismatch")
-    paths, library_hashes = verify_libraries(args.previous, prior, hashes)
+    names = DIRECT_NAMES if args.phase48_direct else NAMES
+    verify = verify_direct if args.phase48_direct else verify_libraries
+    paths, library_hashes = verify(args.previous, prior, hashes)
     references = {prompt: profile.validate_reference(args.control, phase44, prompt) for prompt in profile.ANCHORS}
-    out = bench.ROOT / "reference-results" / f"performance-phase47-redo-long-videos-{datetime.now():%Y%m%d-%H%M%S}"
+    tag = "phase48-direct-review" if args.phase48_direct else "phase47-redo-long-videos"
+    out = bench.ROOT / "reference-results" / f"performance-{tag}-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
     summary = {
         "commit": bench.command("git", "-C", str(bench.ROOT), "rev-parse", "HEAD"),
@@ -274,11 +314,14 @@ def main():
         "native_libraries": hashes,
         "attention_libraries": library_hashes,
         "captures": captures,
-        "phase47_commit": prior["commit"],
+        "source_commit": prior["commit"],
+        "configurations": names,
+        "review": tag,
         "replays": {},
         "videos": {prompt: {} for prompt in references},
         "complete": False,
     }
+    summary["phase48_commit" if args.phase48_direct else "phase47_commit"] = prior["commit"]
     sweep.write_json(out / "libraries.json", paths)
     save(out, summary)
     try:
@@ -287,21 +330,34 @@ def main():
             work.mkdir(parents=True)
             cli = [sys.executable, str(Path(__file__).resolve()), "--replay", capture["path"], "--tokens", str(capture["tokens"]), "--libraries", str(out / "libraries.json")]
             log = work / "replay.log"
-            print(f"Phase 47 redo replay: {prompt}", flush=True)
+            print(f"{tag} replay: {prompt}", flush=True)
             bench.supervised_run(cli, log, work / "telemetry.jsonl", sweep.checked_gpu(gpu["uuid"]))
             rows = re.findall(r"Phase 47 review replay: (.+)", log.read_text())
             if len(rows) != 1:
                 raise RuntimeError("Missing unique replay result")
             result = json.loads(rows[0])
-            if result["tokens"] != capture["tokens"] or set(result["variants"]) != set(NAMES):
+            if result["tokens"] != capture["tokens"] or set(result["variants"]) != set(names):
                 raise RuntimeError("Replay provenance mismatch")
             summary["replays"][prompt] = result
             save(out, summary)
+        if args.phase48_direct:
+            advance = direct_video_gate(summary["replays"])
+            summary["video_decision"] = (
+                "Direct-staging kernel faster on all three prompts; generating matched videos."
+                if advance
+                else "Direct-staging kernel did not demonstrate a repeatable speed advantage on all three prompts."
+            )
+            if args.force_videos and not advance:
+                summary["video_decision"] += " Video generation explicitly requested despite this."
+            save(out, summary)
+            if not (advance or args.force_videos):
+                summary["complete"] = True
+                return
         for i, (prompt, (config, request, historical)) in enumerate(references.items()):
             # Fresh matched control first; rotate candidates between prompts.
-            variants = [pilot.BASELINE, *timing_order(list(pilot.VARIANTS), i)]
+            variants = [pilot.BASELINE, *timing_order(list(names[1:]), i)]
             for name in variants:
-                print(f"Phase 47 redo video: {prompt}/{name}", flush=True)
+                print(f"{tag} video: {prompt}/{name}", flush=True)
                 result_path = out / prompt / name
                 records = summary["videos"][prompt]
                 if not summary["replays"][prompt]["variants"][name].get("timing_valid"):

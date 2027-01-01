@@ -1935,3 +1935,36 @@ git merge --ff-only origin/lingbot-v100-performance
   --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719 \
   --control reference-results/performance-phase44-long-r18-20261231-235515
 ```
+
+## Phase 48 direct-staging performance review
+
+The Phase 47 redo found all three original BM64 candidates slower
+than production, despite only about 0.002% of captured FP16 values
+differing by one ULP. Their decoded videos matched each other but
+not production. They are not retested here.
+
+Phase 48 recompilation of the original kernel remained bit-exact.
+The new direct-staging kernel compiled at 127 registers per thread,
+48 KiB shared memory, zero stack frame and zero spill loads/stores,
+compared with 128 registers and substantial spilling for the old
+alias-LB2 kernel. Its numerical mismatch counts matched the other
+BM64 variants, but the exact-equivalence gate prevented timing.
+This follow-up reuses only the two verified production/direct
+binaries and all three actual long captures. It measures all finite
+outputs with the Phase 47 redo's interleaved CUDA-event method.
+The direct kernel advances to fresh matched 97-frame videos if
+repeatable and faster on all three workloads; otherwise it archives
+isolated performance and errors without wasting video generation.
+Use `--force-videos` if visual review is still desired. No automatic
+adoption, no changes to production and no added VRAM floor.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_attention_review.py \
+  --phase48-direct \
+  --previous reference-results/performance-phase48-long-attention-diagnostics-20270101-021947 \
+  --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719 \
+  --control reference-results/performance-phase44-long-r18-20261231-235515
+```
