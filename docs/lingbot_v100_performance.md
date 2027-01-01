@@ -2276,3 +2276,42 @@ git merge --ff-only origin/lingbot-v100-performance
   --control reference-results/performance-phase44-long-r18-20261231-235515 \
   --previous reference-results/performance-phase55-long-vae-padding-20270101-053352
 ```
+
+Phase 56 completed all six full 97-frame runs, with exact RGB24 hashes
+for all 291 candidate frames and unchanged peak driver memory (29316 MiB).
+VAE control vs candidate seconds: market 12.928576/12.559454,
+fox 13.133155/12.448334, sailboat 13.049678/12.365237;
+median paired speedup 1.055013x, median saved time 0.684441 s.
+Median total speedup was 1.002360x, with substantial unrelated DiT timing
+variation; do not attribute the full-generation variation to the VAE.
+Adopt the exact improvement in the explicit accepted
+`configs/lingbot_video/lingbot_video_v100_phase56.json` preset. Keep
+older presets unchanged for reproducibility.
+
+### Phase 57: packed FP16 causal history replay
+
+Test one narrowly scoped preparation optimization on the accepted
+Phase 56 decoder. Instead of casting each FP32 input/cache to FP16,
+concatenating, padding and converting to channels-last, allocate the
+final channels-last-3d FP16 temporal operand directly. Zero missing
+history, copy the required cached suffix and copy current frames into
+the corresponding slices (dtype conversion during copy). For zero
+temporal padding convert dtype and layout together. Retain the exact
+implicit spatial padding, Conv3d weight layout, FP16 computation and
+FP32 output, leaving all other layers unchanged. The cache continues
+to be maintained by the original model; the candidate never modifies it.
+
+Compare against the accepted Phase 56 path in separate processes on
+all three Phase 54 real 97-frame latent captures, with one cold and two
+repeated decodes, raw frame deviation, decoded hashes, and CUDA/driver
+memory. Validate Phase 56 video/config provenance. Save all six MP4s and
+timings. No production behavior changes from this experimental candidate.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_vae_history.py \
+  --captures reference-results/performance-phase54-long-vae-profile-20270101-051759 \
+  --previous reference-results/performance-phase56-long-r18-vae-padding-20270101-162220
+```

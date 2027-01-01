@@ -70,7 +70,7 @@ def frame_difference(a, b):
     }
 
 
-def replay(source, work, variant, raw_control):
+def replay(source, work, variant, raw_control, *, config_overrides=None, installer=install_variant):
     import torch
 
     from lightx2v.models.video_encoders.hf.lingbot_video.vae import LingBotVideoWanVAE
@@ -79,11 +79,13 @@ def replay(source, work, variant, raw_control):
     config = profile.read_json(source / "config.json")
     config.update(model_path=bench.MODEL, lingbot_vae_profile_decode=False)
     config.pop("lingbot_vae_capture_path", None)
+    if config_overrides:
+        config.update(config_overrides)
     latents = torch.load(source / "final_latents.pt", map_location="cpu", weights_only=True)
     if tuple(latents.shape) != (1, 16, 25, 60, 104) or not torch.isfinite(latents).all():
         raise RuntimeError("Invalid real 97-frame capture")
     model = LingBotVideoWanVAE(config)
-    patched = install_variant(model.model, variant)
+    patched = installer(model.model, variant)
     info = SimpleNamespace(task="t2v", save_result_path=None, return_result_tensor=True)
     timings = []
     first = None
@@ -132,9 +134,9 @@ def replay(source, work, variant, raw_control):
     sweep.write_json(work / "result.json", result)
 
 
-def overview(results):
+def overview(results, variants=VARIANTS):
     output = {}
-    for variant in VARIANTS[1:]:
+    for variant in variants[1:]:
         pairs = [(rows["control"], rows[variant]) for rows in results.values() if "control" in rows and variant in rows]
         if not pairs:
             continue
