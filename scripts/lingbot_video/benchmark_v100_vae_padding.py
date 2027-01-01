@@ -70,7 +70,7 @@ def frame_difference(a, b):
     }
 
 
-def replay(source, work, variant, raw_control, *, config_overrides=None, installer=install_variant):
+def replay(source, work, variant, raw_control, *, config_overrides=None, installer=install_variant, count_key="patched_conv3d"):
     import torch
 
     from lightx2v.models.video_encoders.hf.lingbot_video.vae import LingBotVideoWanVAE
@@ -121,7 +121,7 @@ def replay(source, work, variant, raw_control, *, config_overrides=None, install
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(final)], check=True, timeout=30)
     raw.unlink()
     result = {
-        "patched_conv3d": patched,
+        count_key: patched,
         "timings": timings,
         "cold_s": timings[0]["seconds"],
         "warm_median_s": statistics.median(t["seconds"] for t in timings[1:]),

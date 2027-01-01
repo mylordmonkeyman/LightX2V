@@ -2344,3 +2344,40 @@ git merge --ff-only origin/lingbot-v100-performance
   --control reference-results/performance-phase56-long-r18-vae-padding-20270101-162220 \
   --previous reference-results/performance-phase57-long-vae-history-20270101-164509
 ```
+
+Phase 58 completed six full-video runs. All 291 candidate frames matched
+the Phase 56 decoded RGB24 hashes exactly. VAE control/candidate seconds:
+market 12.424391/11.985951, fox 12.520389/11.922577, sailboat
+12.461346/11.977332; median speedup 1.040411x, median saved 0.484014 s.
+Peak driver VRAM unchanged at 29316 MiB. Median total speedup 0.996892x
+is indistinguishable from run variation; unrelated DiT/initialization
+timings varied substantially. Adopt the measured exact decoder improvement
+in `configs/lingbot_video/lingbot_video_v100_phase58.json`.
+
+### Phase 59: FP32 spatial upsampling channels-last replay
+
+Phase 54 attributed ~1.42 s to the three spatial upsampling Conv2d
+layers, mainly the final two (~1.34 s). Test an FP32 layout-only
+candidate: convert only the three upsampling Conv2d weights to
+channels-last, and convert the input to channels-last before the existing
+nearest-exact upsampling (rather than converting the larger expanded
+operand). Conv2d naturally uses channels-last weights and input;
+the output can feed subsequent decoder layers in channels-last format.
+Keep FP32 weights, inputs, outputs, nearest-neighbor math, and the
+accepted Phase 58 packed Conv3d path. Leave the attention Conv2d modules
+untouched. A different cuDNN algorithm/layout may change numerical
+rounding, so do not assume equivalence.
+
+Compare the fresh accepted Phase 58 VAE and candidate on all three real
+97-frame Phase 54 final latent captures; one cold and two repeated
+decodes per condition. Save raw-frame deviation, decoded hashes, timings,
+peak GPU memory and all six videos. No production changes for the pilot.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_vae_upsample_layout.py \
+  --captures reference-results/performance-phase54-long-vae-profile-20270101-051759 \
+  --previous reference-results/performance-phase58-long-r18-vae-history-20270101-165346
+```
