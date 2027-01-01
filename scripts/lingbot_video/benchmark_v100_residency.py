@@ -681,7 +681,7 @@ def stop_process(process):
         process.wait()
 
 
-def supervised_run(args, log_file, telemetry, initial, host_profile=False):
+def supervised_run(args, log_file, telemetry, initial, host_profile=False, timeout_s=480):
     samples = [initial]
     start = time.monotonic()
     with log_file.open("a") as log, telemetry.open("w") as trace:
@@ -694,8 +694,8 @@ def supervised_run(args, log_file, telemetry, initial, host_profile=False):
         process = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             while process.poll() is None:
-                if time.monotonic() - start > 480:
-                    raise RuntimeError("Eight-minute inference timeout")
+                if time.monotonic() - start > timeout_s:
+                    raise RuntimeError("Eight-minute inference timeout" if timeout_s == 480 else f"Inference timeout ({timeout_s} seconds)")
                 sample = gpu_sample()
                 if host_profile:
                     sample["process_memory_kib"] = process_memory(process.pid)

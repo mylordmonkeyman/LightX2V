@@ -164,7 +164,7 @@ def coverage(log, name):
     return result
 
 
-def run_one(out, config, request, name, gpu, control, inference_module="lightx2v.infer", expected_frames=FRAMES):
+def run_one(out, config, request, name, gpu, control, inference_module="lightx2v.infer", expected_frames=FRAMES, timeout_s=480):
     out.mkdir(parents=True)
     raw, video = out / "candidate.raw.mp4", out / "candidate.mp4"
     request = dict(request, save_result_path=str(raw))
@@ -207,7 +207,7 @@ def run_one(out, config, request, name, gpu, control, inference_module="lightx2v
     try:
         initial = checked_gpu(gpu["uuid"])
         result["host_memory_before"] = bench.host_memory_counters()
-        samples = bench.supervised_run(cli, log_file, out / "telemetry.jsonl", initial, host_profile=True)
+        samples = bench.supervised_run(cli, log_file, out / "telemetry.jsonl", initial, host_profile=True, timeout_s=timeout_s)
         result["host_memory_after"] = bench.host_memory_counters()
         result["host_vmstat_delta"] = {key: result["host_memory_after"]["vmstat"][key] - value for key, value in result["host_memory_before"]["vmstat"].items()}
         result.update(driver_peak_used_mib=max(s["used"] for s in samples), min_driver_free_mib=min(s["total"] - s["used"] for s in samples), max_temp_c=max(s["temp"] for s in samples))
@@ -252,7 +252,7 @@ def run_one(out, config, request, name, gpu, control, inference_module="lightx2v
         if (
             name == CONTROL
             or (isinstance(exc, InterruptedError))
-            or (isinstance(exc, RuntimeError) and str(exc).startswith(("GPU", "Other GPU", "Eight-minute", "Expected physical GPU", "Expected 200 W")))
+            or (isinstance(exc, RuntimeError) and str(exc).startswith(("GPU", "Other GPU", "Eight-minute", "Inference timeout", "Expected physical GPU", "Expected 200 W")))
         ):
             raise
         checked_gpu(gpu["uuid"])
