@@ -104,7 +104,6 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 or not config.get("lingbot_video_reference_offload", False)
                 or not torch.cuda.is_available()
                 or torch.cuda.get_device_capability() != (7, 0)
-                or self.moe_capture_path
             ):
                 raise ValueError("Native LingBot combine requires eager SM70 FP16 reference expert-loop or bulk inference with hidden=2048, top-k=8")
             from lightx2v.models.networks.lingbot_video.infer.v100_moe_combine import NativeCombine

@@ -2005,3 +2005,48 @@ git merge --ff-only origin/lingbot-v100-performance
   --capture-source reference-results/performance-phase46-long-r18-counters-20270101-015719 \
   --control reference-results/performance-phase44-long-r18-20261231-235515
 ```
+
+### Phase 49 result — reject both wide pilots
+
+All three long captures completed; 128-query/512-thread prefetch
+and direct variants achieved 0.8413x and 0.6986x median paired
+throughput. Both differ by at most one FP16 ULP on roughly 0.002%
+of values. Neither warrants a video run or production integration.
+Archive: performance-phase49-wide-review-20270101-030606.zip.
+
+## Phase 50 — packed gate/value expert projection replay
+
+Phase 45 measured 10.444 s of expert compute, the largest stage
+after dense attention. Production evaluates the two FC1 projections
+separately for each of 128 routed experts. Test one wider GEMM
+instead: either token-major output with contiguous gate/value
+copies, or feature-major output with contiguous splits and a
+transposed activation operand for FC2. The latter avoids the split
+copies. Both reuse the existing native dispatch, FP16 LUT
+activation, and native weighted combine. This is not grouped GEMM
+or bulk activation; neither previously rejected path is retested.
+
+Capture the first real routed call from each of the three exact
+97-frame production controls. Enable the existing diagnostic
+capture with native combine, retaining the actual routed result.
+Replay must match production bitwise before timing candidates.
+Report candidate numerical deviations, determinism, route counts,
+nine rotating timing rounds and incremental allocation peaks.
+Prepacking time and permanent packed weights are excluded from
+the per-call timings; the replay retains both weight layouts for
+comparison. If a layout wins, a separate follow-up must integrate
+packing into staging and measure complete videos, total VRAM,
+and decoded video deviation. No new production backend or VRAM
+floor. No candidate full videos at this replay stage.
+
+Run:
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_moe_packed.py \
+  --control reference-results/performance-phase44-long-r18-20261231-235515
+```
+
+Raw captures remain in a hidden sibling directory, outside the ZIP.
