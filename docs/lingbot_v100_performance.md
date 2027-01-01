@@ -2467,3 +2467,57 @@ git merge --ff-only origin/lingbot-v100-performance
   scripts/lingbot_video/benchmark_v100_moe_quants.py \
   --previous reference-results/performance-phase50-long-moe-packed-20270101-032314
 ```
+
+### Phase 60 results and Phase 61 full-video pilot
+
+Expanded Phase 60 completed on the three real 97-frame captures. FP16
+replayed bit-exactly. All ten rows were finite and repeat-exact:
+
+| Format | Median resident ms | Median staged ms | Paired staged speedup | Worst relative RMSE |
+|---|---:|---:|---:|---:|
+| FP16 | 48.75 | 160.38 | 1.000 | 0 |
+| INT8 G64 | 53.89 | 111.43 | 1.440 | 0.006559 |
+| ConvRot INT8 G64 | 57.74 | 115.61 | 1.388 | 0.006159 |
+| INT4 G64 | 52.84 | 83.05 | 1.928 | 0.118351 |
+| ConvRot INT4 G64 | 57.06 | 87.13 | 1.840 | 0.111114 |
+| NF4 G64 | 53.13 | 82.96 | 1.933 | 0.098924 |
+| INT8 channel | 54.26 | 110.03 | 1.463 | 0.009045 |
+| ConvRot INT8 channel | 58.34 | 114.72 | 1.398 | 0.008072 |
+| W8A8 | 90.22 | 147.08 | 1.089 | 0.030230 |
+| ConvRot W8A8 | 94.79 | 151.34 | 1.055 | 0.010750 |
+
+ConvRot improves every matched error but costs compute; W8A8 uses actual
+cuBLAS signed integer GEMM and is too slow on V100 to advance. NF4
+dominates both uniform INT4 variants in this replay (equal weight bytes,
+better error and timing), but its full-video quality remains unknown.
+INT8 G64 offers the lowest-error nonrotated candidate; ConvRot G64 has
+slightly lower error at a cost; NF4 offers the aggressive memory option.
+
+Phase 61 compares fresh Phase 58 FP16 plus these three candidates,
+each on market, fox and sailboat (12 actual 97-frame videos). The pilot
+quantizes after checkpoint loading and LoRA merging, before the first
+DiT pass. All 48 routed banks receive the candidate approximation.
+Keep 18 resident banks expanded in FP16 (offline expansion before upload).
+For the other 30, retain only compact CPU codes/scales and reuse the
+existing double-host packed DMA, expanding on the compute stream before
+binding. ConvRot only changes routed-expert dispatch and down input, not
+routing scores, shared experts, attention or VAE. Production is unchanged.
+Preflight includes the extra expanded streamed expert bank.
+
+Measure cold request times including one-time encoding and separately
+compute a DiT estimate excluding explicitly logged encoding time (not
+an actual warm-request benchmark). Report measured per-step PCIe volume,
+FFN, driver VRAM, decoded metrics, and all videos on a comparison page;
+nonidentical output is valid for evaluation but not automatically adopted.
+The Phase 60 native library is hash-validated and reused. No increased
+residency in this phase, no weight cache persisted.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python \
+  scripts/lingbot_video/benchmark_v100_moe_quants_video.py \
+  --control reference-results/performance-phase58-long-r18-vae-history-20270101-165346 \
+  --previous reference-results/performance-phase60-long-moe-quants-20270101-192444
+```
