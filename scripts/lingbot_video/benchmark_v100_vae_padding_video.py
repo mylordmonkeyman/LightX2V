@@ -30,20 +30,20 @@ def padding_coverage(log, enabled):
     return counts
 
 
-def validate_previous(directory, previous, references):
-    if not previous["complete"] or previous["commit"] != PHASE55_COMMIT or previous["frames"] != 97:
-        raise RuntimeError("Expected completed Phase 55 replay")
+def validate_previous(directory, previous, references, expected_commit=PHASE55_COMMIT, candidate_name=CANDIDATE):
+    if not previous["complete"] or previous["commit"] != expected_commit or previous["frames"] != 97:
+        raise RuntimeError("Expected completed matching VAE replay")
     for prompt, (_, _, anchor) in references.items():
         rows = previous["results"][prompt]
-        control, candidate = rows["control"], rows[CANDIDATE]
-        for name, row in (("control", control), (CANDIDATE, candidate)):
+        control, candidate = rows["control"], rows[candidate_name]
+        for name, row in (("control", control), (candidate_name, candidate)):
             if (
                 not row["matches_phase54"]
                 or row["decoded_sha256"] != anchor["decoded_sha256"]
                 or not row["frame_difference"]["exact"]
                 or len(row["timings"]) != 3
                 or not all(t["matches_first"] for t in row["timings"])
-                or row["patched_conv3d"] != (33 if name == CANDIDATE else 0)
+                or row["patched_conv3d"] != (33 if name == candidate_name else 0)
                 or bench.inspect_video(directory / prompt / name / "video.mp4", 97) != anchor["decoded_sha256"]
             ):
                 raise RuntimeError(f"{prompt}: {name} invalid replay evidence")
@@ -51,8 +51,8 @@ def validate_previous(directory, previous, references):
             raise RuntimeError(f"{prompt}: candidate replay did not improve both timings")
 
 
-def vae_comparison(results):
-    pairs = [(r[CONTROL], r[CANDIDATE]) for r in results.values() if all(r.get(name, {}).get("video_completed") for name in CONFIGURATIONS)]
+def vae_comparison(results, control_name=CONTROL, candidate_name=CANDIDATE):
+    pairs = [(r[control_name], r[candidate_name]) for r in results.values() if all(r.get(name, {}).get("video_completed") for name in (control_name, candidate_name))]
     if not pairs:
         return {}
     base = [a["timings_s"]["Run VAE Decoder"][0] for a, _ in pairs]

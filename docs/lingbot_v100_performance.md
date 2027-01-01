@@ -2315,3 +2315,32 @@ git merge --ff-only origin/lingbot-v100-performance
   --captures reference-results/performance-phase54-long-vae-profile-20270101-051759 \
   --previous reference-results/performance-phase56-long-r18-vae-padding-20270101-162220
 ```
+
+### Phase 58: integrated packed causal history
+
+Phase 57 real-latent replay passed every quality check (bit-exact float
+frames, all decoded RGB24 hashes, all repeats). Warm control/candidate
+seconds were market 11.933/11.509, fox 11.959/11.489, sailboat
+11.987/11.495; median speedups 1.038389x cold and 1.040933x warm.
+Driver peak increased from 10144 to 10484 MiB during isolated VAE replay
+(+340 MiB). The DiT peak is much higher; confirm integrated peak rather
+than assuming the isolated memory increase is free.
+
+Share the exact tested history-packing implementation in the production
+VAE helper; opt-in `lingbot_vae_packed_history` requires the accepted
+implicit spatial padding and SM70 mixed FP16 decoder path. Keep Phase 56
+accepted preset unchanged. Phase 58 candidate preset differs only by the
+new flag. Fresh full-video A/B for the three frozen 97-frame prompts;
+require both 33-layer padding/history configuration evidence and
+192 concurrent expert calls, decoded equality, timing and memory.
+Keep actual videos and decoded deviation metrics even if rejected.
+No additional VRAM guard or unrelated runtime changes.
+
+```bash
+cd /opt/ai/lightx2v-reference
+git fetch origin lingbot-v100-performance
+git merge --ff-only origin/lingbot-v100-performance
+/opt/ai/lightx2v-baseline/.venv/bin/python scripts/lingbot_video/benchmark_v100_vae_history_video.py \
+  --control reference-results/performance-phase56-long-r18-vae-padding-20270101-162220 \
+  --previous reference-results/performance-phase57-long-vae-history-20270101-164509
+```

@@ -20,37 +20,14 @@ FLAG = "lingbot_vae_implicit_spatial_padding"
 
 
 def pack_history(x, cache_x, history):
-    """Assemble the same FP16 causal input directly in the final NDHWC storage."""
-    import torch
+    from lightx2v.models.video_encoders.hf.lingbot_video.vae_padding import pack_history as implementation
 
-    if history == 0:
-        return x.to(dtype=torch.float16, memory_format=torch.channels_last_3d)
-    used = min(history, cache_x.shape[2]) if cache_x is not None else 0
-    missing = history - used
-    n, c, t, h, w = x.shape
-    packed = torch.empty((n, c, history + t, h, w), device=x.device, dtype=torch.float16, memory_format=torch.channels_last_3d)
-    if missing:
-        packed[:, :, :missing].zero_()
-    if used:
-        packed[:, :, missing:history].copy_(cache_x[:, :, -used:])
-    packed[:, :, history:].copy_(x)
-    return packed
-
-
-def packed_forward(conv, x, cache_x=None):
-    import torch.nn.functional as F
-
-    pw, pw_right, ph, ph_right, history, right = conv._padding
-    if pw != pw_right or ph != ph_right or history < 0 or right != 0:
-        raise RuntimeError("Unsupported causal padding geometry")
-    packed = pack_history(x, cache_x, history)
-    # Same precision, implicit spatial padding, weights and returned FP32 as
-    # the accepted Phase 56 path; only operand preparation changes.
-    return F.conv3d(packed, conv.weight, conv.bias, conv.stride, (0, ph, pw), conv.dilation, conv.groups).float()
+    return implementation(x, cache_x, history)
 
 
 def install_variant(model, variant):
     from lightx2v.models.video_encoders.hf.lingbot_video.vae import WanCausalConv3d
+    from lightx2v.models.video_encoders.hf.lingbot_video.vae_padding import packed_forward
 
     if variant == "control":
         return 0
@@ -68,18 +45,18 @@ def install_variant(model, variant):
     return count
 
 
-def validate_phase56(directory, summary, captures):
+def validate_phase56(directory, summary, captures=None):
     if not summary["complete"] or summary["commit"] != PHASE56_COMMIT or summary["frames"] != 97 or not summary["vae_comparison"]["all_exact_accepted"]:
         raise RuntimeError("Expected completed accepted Phase 56 A/B")
     preset = profile.read_json(bench.ROOT / "configs/lingbot_video/lingbot_video_v100_phase56.json")
     for prompt, (anchor, request_hash, tokens) in profile.ANCHORS.items():
         root = directory / prompt / "implicit-spatial-cl"
         row = summary["results"][prompt]["implicit-spatial-cl"]
-        capture = captures["results"][prompt]["generation"]
         if (
             not row["accepted"]
             or row["decoded_sha256"] != anchor
-            or capture["decoded_sha256"] != anchor
+            or (captures is not None and captures["results"][prompt]["generation"]["decoded_sha256"] != anchor)
+            or profile.read_json(root / "summary.json") != row
             or row["coverage"]["tokens"] != tokens
             or row["padding_coverage"] != [33]
             or row["stream_coverage"] != [[2, n] for n in (48, 96, 144, 192)]

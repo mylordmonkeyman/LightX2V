@@ -25,7 +25,7 @@ from lightx2v.models.video_encoders.hf.cosmos3.vae import (
     patchify,
     unpatchify,
 )
-from lightx2v.models.video_encoders.hf.lingbot_video.vae_padding import causal_forward
+from lightx2v.models.video_encoders.hf.lingbot_video.vae_padding import causal_forward, packed_forward
 from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -347,15 +347,26 @@ def _fp16_conv_forward(original):
     return forward
 
 
-def enable_fp16_decoder_conv3d(model, implicit_spatial_padding=False):
+def enable_fp16_decoder_conv3d(model, implicit_spatial_padding=False, packed_history=False):
     """Use the validated diagnostic Conv3d-only mixed-precision layout."""
     nn.utils.convert_conv3d_weight_memory_format(model, torch.channels_last_3d)
     count = 0
     padded = 0
+    packed = 0
     for conv in model.decoder.modules():
         if isinstance(conv, nn.Conv3d):
             conv.to(dtype=torch.float16)
             original = conv.forward
+            if packed_history and isinstance(conv, WanCausalConv3d):
+
+                def forward(x, cache_x=None, conv=conv):
+                    return packed_forward(conv, x, cache_x)
+
+                conv.forward = forward
+                padded += 1
+                packed += 1
+                count += 1
+                continue
             if implicit_spatial_padding and isinstance(conv, WanCausalConv3d):
 
                 def original(x, cache_x=None, conv=conv):
@@ -370,6 +381,10 @@ def enable_fp16_decoder_conv3d(model, implicit_spatial_padding=False):
         if not padded:
             raise RuntimeError("No causal decoder Conv3d layers for implicit spatial padding")
         logger.info("LingBot VAE implicit spatial padding: causal Conv3d count={}", padded)
+    if packed_history:
+        if not packed:
+            raise RuntimeError("No causal decoder Conv3d layers for packed history")
+        logger.info("LingBot VAE packed history: causal Conv3d count={}", packed)
     return count
 
 
@@ -384,6 +399,9 @@ class LingBotVideoWanVAE:
         self.one_way_decode = config.get("lingbot_vae_one_way_decode", False)
         self.profile_decode = config.get("lingbot_vae_profile_decode", False)
         self.implicit_spatial_padding = config.get("lingbot_vae_implicit_spatial_padding", False)
+        self.packed_history = config.get("lingbot_vae_packed_history", False)
+        if self.packed_history and not self.implicit_spatial_padding:
+            raise ValueError("Packed history requires implicit spatial padding")
         if self.implicit_spatial_padding and not config.get("lingbot_vae_fp16_conv3d", False):
             raise ValueError("Implicit spatial padding requires the SM70 FP16 decoder Conv3d path")
         if self.profile_decode and not self.one_way_decode:
@@ -430,7 +448,7 @@ class LingBotVideoWanVAE:
         if self.config.get("lingbot_vae_fp16_conv3d", False):
             if self.dtype != torch.float32 or not self.channels_last or AI_DEVICE != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
                 raise ValueError("LingBot mixed decoder Conv3d requires an FP32 channels-last VAE on SM70 CUDA")
-            count = enable_fp16_decoder_conv3d(self.model, self.implicit_spatial_padding)
+            count = enable_fp16_decoder_conv3d(self.model, self.implicit_spatial_padding, self.packed_history)
             logger.info("LingBot VAE mixed precision: FP16 decoder Conv3d count={}, FP32 outputs and other layers", count)
         self.model.eval().requires_grad_(False)
         self.latents_mean = torch.tensor(self.vae_config["latents_mean"], dtype=torch.float32).view(1, -1, 1, 1, 1)
