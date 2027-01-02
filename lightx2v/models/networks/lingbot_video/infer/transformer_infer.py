@@ -97,6 +97,11 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.attention_layout = config.get("lingbot_attention_layout", "auto")
         self.probe_attention = config.get("lingbot_probe_attention", False)
         self.attention_probed = False
+        self.sparsity_probe = None
+        if config.get("lingbot_attention_sparsity_path"):
+            from lightx2v.models.networks.lingbot_video.infer.attention_sparsity import AttentionSparsityProbe
+
+            self.sparsity_probe = AttentionSparsityProbe(config["lingbot_attention_sparsity_path"])
         self.attention_capture_path = config.get("lingbot_attention_capture_path")
         self.attention_captured = False
         self.capture_eager_attention = config.get("lingbot_capture_eager_attention", False)
@@ -197,6 +202,16 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         self.external_attention = None
         if self.attention_layout == "auto":
             self._select_default_attention()
+        if self.sparsity_probe is not None and (
+            self.attention_layout != "external"
+            or self.graph_attention
+            or self.fused_qkv
+            or not self.reference_auto_residency
+            or self.reference_resident_cap != 0
+            or config.get("enable_cfg", False)
+            or int(config["infer_steps"]) != 4
+        ):
+            raise ValueError("Sparsity probe requires four-step eager non-CFG R0 attention")
         if self.profile_attention_breakdown and (
             self.attention_layout != "external" or self.graph_attention or self.fused_qkv or self.attention_capture_path or self.qkv_capture_path or self.probe_attention
         ):
@@ -396,6 +411,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
                 self.attention_capture_path,
             )
             logger.info("LingBot attention operands saved: {}", self.attention_capture_path)
+        if self.sparsity_probe is not None:
+            self.sparsity_probe.observe(q, k, v, hidden_states)
         self._breakdown_boundary("attention_out")
         return weights.attn.to_out.apply(hidden_states.to(dtype=self.compute_dtype))
 
@@ -559,6 +576,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             logger.info("LingBot reference resident blocks released")
 
     def infer(self, block_weights, pre_infer_out):
+        if self.sparsity_probe is not None:
+            self.sparsity_probe.begin(pre_infer_out)
         hidden_states = pre_infer_out.hidden_states
         temb6 = pre_infer_out.temb6
         if self.compact_modulation:
@@ -658,6 +677,8 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
             )
             with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION), prefetch_context as prefetch:
                 for block_idx, cpu_weights in enumerate(cpu_blocks):
+                    if self.sparsity_probe is not None:
+                        self.sparsity_probe.block = block_idx
                     block = residents.get(block_idx)
                     if block is None:
                         transferred += 1
