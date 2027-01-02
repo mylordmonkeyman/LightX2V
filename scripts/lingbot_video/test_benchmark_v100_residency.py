@@ -232,8 +232,15 @@ class ResidencyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.gate_phase32(dict(previous, **change), identity, gpu)
 
+    def test_default_v100_performance(self):
+        folder = bench.ROOT / "configs/lingbot_video"
+        preset = json.loads((folder / "lingbot_video_v100_performance.json").read_text())
+        validated = json.loads((folder / "lingbot_video_v100_phase62_auto.json").read_text())
+        self.assertEqual(preset, dict(validated, lingbot_reference_resident_blocks=0))
+        self.assertTrue(preset["lingbot_reference_auto_residency"])
+
     def test_frozen_config(self):
-        config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_performance.json").read_text())
+        config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_phase11.json").read_text())
         config["lingbot_vae_fp16_conv3d"] = True
         control = bench.candidate_config(config, 12, False)
         candidate = bench.candidate_config(config, 14, False)
@@ -371,7 +378,7 @@ class ResidencyTests(unittest.TestCase):
         with patch.object(bench, "command", return_value="c" * 40):
             self.assertFalse(bench.same_inference_revision(old, new))
         self.assertFalse(bench.same_inference_revision("not-a-sha", new))
-        config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_performance.json").read_text())
+        config = json.loads((bench.ROOT / "configs/lingbot_video/lingbot_video_v100_phase11.json").read_text())
         config["lingbot_vae_fp16_conv3d"] = True
         a = bench.candidate_config(config, 12, False, packed=True)
         b = bench.candidate_config(config, 14, False, packed=True)
