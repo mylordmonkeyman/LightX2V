@@ -101,7 +101,7 @@ class LingBotVideoTransformerInfer(BaseTransformerInfer):
         if config.get("lingbot_attention_sparsity_path"):
             from lightx2v.models.networks.lingbot_video.infer.attention_sparsity import AttentionSparsityProbe
 
-            self.sparsity_probe = AttentionSparsityProbe(config["lingbot_attention_sparsity_path"])
+            self.sparsity_probe = AttentionSparsityProbe(config["lingbot_attention_sparsity_path"], config.get("lingbot_attention_sparsity_variant"))
         self.attention_capture_path = config.get("lingbot_attention_capture_path")
         self.attention_captured = False
         self.capture_eager_attention = config.get("lingbot_capture_eager_attention", False)

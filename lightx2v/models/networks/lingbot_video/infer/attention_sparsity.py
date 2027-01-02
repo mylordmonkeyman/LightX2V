@@ -133,8 +133,11 @@ def sample_head(q, k, v, reference, n_video, grid, samples, tile=TILE):
 
 
 class AttentionSparsityProbe:
-    def __init__(self, path):
+    def __init__(self, path, variant=None):
         self.path = Path(path)
+        if variant not in (None, "calibration", "validation"):
+            raise ValueError("Unknown selective sparsity probe variant")
+        self.variant = variant
         self.step = -1
         self.block = None
 
@@ -148,10 +151,13 @@ class AttentionSparsityProbe:
     def observe(self, q, k, v, output):
         import torch
 
-        if self.block not in BLOCKS:
+        if self.variant is None and self.block not in BLOCKS:
             return
         if self.step not in range(4) or q.ndim != 3 or q.shape[1:] != (16, 128) or any(x.shape != q.shape for x in (k, v)):
             raise ValueError("Expected four-step D128/16-head LingBot attention")
+        if self.variant is not None:
+            self.observe_selective(q, k, v, output)
+            return
         samples = query_samples(self.n_video, q.shape[0])
         ref = output.reshape_as(q)
         # Operands remain on device, read-only. No full NxN score matrix or
@@ -160,5 +166,19 @@ class AttentionSparsityProbe:
             for h in range(q.shape[1]):
                 for row in sample_head(q[:, h], k[:, h], v[:, h], ref[:, h], self.n_video, self.grid, samples):
                     row.update(step=self.step, block=self.block, head=h, tokens=q.shape[0], grid=list(self.grid), n_video=self.n_video)
+                    handle.write(json.dumps(row, allow_nan=False) + "\n")
+                handle.flush()
+
+    def observe_selective(self, q, k, v, output):
+        import torch
+
+        from lightx2v.models.networks.lingbot_video.infer.attention_selective_probe import sample_selective_head, video_samples
+
+        samples = video_samples(self.n_video, self.variant)
+        ref = output.reshape_as(q)
+        with torch.inference_mode(), torch.autocast(device_type=q.device.type, enabled=False), self.path.open("a") as handle:
+            for h in range(q.shape[1]):
+                for row in sample_selective_head(q[:, h], k[:, h], v[:, h], ref[:, h], self.n_video, samples):
+                    row.update(step=self.step, block=self.block, head=h, tokens=q.shape[0], grid=list(self.grid), n_video=self.n_video, variant=self.variant)
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
                 handle.flush()
